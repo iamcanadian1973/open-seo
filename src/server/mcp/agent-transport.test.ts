@@ -1,6 +1,7 @@
 import type * as Jose from "jose";
 import type * as Auth from "@/lib/auth";
 import type * as Ga4Client from "@/server/lib/ga4Client";
+import type * as GscServiceModule from "@/server/features/gsc/services/GscService";
 import type * as GscClient from "@/server/lib/gscClient";
 import { generateKeyPair, SignJWT } from "jose";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +11,7 @@ import {
 } from "./transport";
 import { z } from "zod";
 import { Ga4TokenError } from "@/server/lib/ga4Errors";
+import { GscApiError } from "@/server/lib/gscErrors";
 
 const issuer = "https://test-team.cloudflareaccess.com";
 const audience = "agent-audience";
@@ -67,9 +69,13 @@ vi.mock("@/server/features/projects/repositories/ProjectRepository", () => ({
 vi.mock("@/server/features/ga4/services/Ga4Service", () => ({
   Ga4Service: { getConnection: mocks.getGa4Connection },
 }));
-vi.mock("@/server/features/gsc/services/GscService", () => ({
-  GscService: { getConnection: mocks.getGscConnection },
-}));
+vi.mock(
+  "@/server/features/gsc/services/GscService",
+  async (importOriginal) => ({
+    ...(await importOriginal<typeof GscServiceModule>()),
+    GscService: { getConnection: mocks.getGscConnection },
+  }),
+);
 vi.mock("@/server/lib/ga4Client", async (importOriginal) => ({
   ...(await importOriginal<typeof Ga4Client>()),
   createGa4AdminClient: mocks.ga4Client,
@@ -303,6 +309,39 @@ describe("HQ 6039 read-only MCP", () => {
       },
     });
   });
+
+  it.each([
+    { body: "PERMISSION_DENIED", requiresReconnect: true },
+    { body: "SERVICE_DISABLED", requiresReconnect: false },
+  ])(
+    "classifies a Search Console 403 with $body",
+    async ({ body, requiresReconnect }) => {
+      mocks.listGscSites.mockRejectedValueOnce(
+        new GscApiError(403, "denied", body),
+      );
+      const response = await handleOpenSeoAgentMcpRequest(
+        request({
+          token: await signedToken(),
+          name: "get_project_google_connection_status",
+        }),
+        {},
+        ctx,
+      ).then(rpc);
+
+      if (requiresReconnect) {
+        expect(response.result?.structuredContent).toMatchObject({
+          searchConsole: {
+            siteUrl: "sc-domain:example.test",
+            status: "reconnect_required",
+            requiresReconnect: true,
+          },
+        });
+      } else {
+        expect(response.result?.isError).toBe(true);
+        expect(response.result?.structuredContent).toBeUndefined();
+      }
+    },
+  );
 
   it.each([
     ["missing assertion", null],

@@ -1,11 +1,14 @@
 import { z } from "zod";
 import { Ga4Service } from "@/server/features/ga4/services/Ga4Service";
-import { GscService } from "@/server/features/gsc/services/GscService";
+import {
+  GscService,
+  isExpectedGrantFailure,
+} from "@/server/features/gsc/services/GscService";
 import { AppError } from "@/server/lib/errors";
 import { createGa4AdminClient } from "@/server/lib/ga4Client";
 import { Ga4AdminApiError, Ga4TokenError } from "@/server/lib/ga4Errors";
 import { createGscClient } from "@/server/lib/gscClient";
-import { GscApiError, GscTokenError } from "@/server/lib/gscErrors";
+import { GscApiError } from "@/server/lib/gscErrors";
 import { mcpResponse } from "@/server/mcp/formatters";
 import { withMcpProjectAuth } from "@/server/mcp/project-auth";
 import { projectIdSchema } from "@/server/mcp/schemas";
@@ -64,10 +67,8 @@ async function checkGsc(
       ? "connected"
       : "property_unavailable";
   } catch (error) {
-    if (
-      error instanceof GscTokenError ||
-      (error instanceof GscApiError && error.status === 401)
-    ) {
+    const apiDisabled = error instanceof GscApiError && error.apiDisabled;
+    if (isExpectedGrantFailure(error) && !apiDisabled) {
       return "reconnect_required";
     }
     throw new AppError(
