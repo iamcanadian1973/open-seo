@@ -18,6 +18,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const roles = ["audit", "app"];
 const workers = { app: "open-seo-selfhost", audit: "open-seo-selfhost-audit" };
 const host = "seo.digitalfusionstudios.com";
+export { host as selfhostDomain, workers as selfhostWorkers };
 const known = {
   app: [
     "DB",
@@ -161,6 +162,9 @@ const baseline = z.strictObject({
       database: z.uuid(),
       bindings: z.record(names, bindingType),
       workflows: z.array(suffixName),
+      bindingTargets: z
+        .record(names, z.record(bindingType, z.string()))
+        .optional(),
     }),
   ),
   team: z.string().regex(/^[a-z0-9-]{1,63}\.cloudflareaccess\.com$/i),
