@@ -8,7 +8,7 @@ format_pid=$!
 trap 'kill "$format_pid" 2>/dev/null || true' EXIT
 
 knip
-node --test scripts/selfhost-deploy-preflight.test.mjs scripts/selfhost-binding-envelope.test.mjs
+node --test scripts/selfhost-deploy-preflight.test.mjs scripts/selfhost-binding-envelope.test.mjs scripts/selfhost-capture.test.mjs
 pnpm db:check
 tsc --noEmit -p tests/badseo/tsconfig.json
 tsc --noEmit -p tsconfig.report-widgets.json

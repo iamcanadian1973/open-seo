@@ -158,7 +158,11 @@ function uploadReceipt(result, plain) {
 }
 
 // Used inside Wrangler's response boundary before its debug/error formatting.
-export function cloudflareResponse(stage, plain = {}) {
+export function cloudflareResponse(
+  stage,
+  plain = {},
+  project = (result) => result,
+) {
   return (status, text) => {
     try {
       if (status === 204 && !text && stage === "assets") return {};
@@ -174,7 +178,7 @@ export function cloudflareResponse(stage, plain = {}) {
       }
       if (stage === "upload") return uploadReceipt(response.result, plain);
       if (stage === "secrets") return secretList(response.result);
-      return response.result;
+      return project(response.result);
     } catch (error) {
       if (error instanceof UnknownPlainSetting) throw error;
       throw new Error("Cloudflare " + stage + " response was rejected.");
@@ -235,6 +239,7 @@ async function main() {
   const [command, planFile, recoveryFile, ...extra] = process.argv.slice(2);
   if (
     ![
+      "capture",
       "preflight",
       "deploy",
       "verify",
@@ -242,11 +247,12 @@ async function main() {
       "restore-schedules",
     ].includes(command) ||
     !planFile ||
-    !recoveryFile ||
+    (command === "capture" ? recoveryFile !== undefined : !recoveryFile) ||
     extra.length
   ) {
     console.error(
-      "Usage: node scripts/selfhost-update.mjs <preflight|deploy|verify|rollback|restore-schedules> <reviewed-plan.json> <recovery.json>",
+      "Usage: node scripts/selfhost-update.mjs capture <release.json>\n" +
+        "       node scripts/selfhost-update.mjs <preflight|deploy|verify|rollback|restore-schedules> <reviewed-plan.json> <recovery.json>",
     );
     process.exitCode = 1;
     return;
@@ -277,6 +283,12 @@ async function main() {
   };
   let schedulesMayBePaused = false;
   try {
+    if (command === "capture") {
+      stage = "capture the current Worker names and targets";
+      const { captureRelease } = await import("./selfhost-capture.mjs");
+      await captureRelease(planFile);
+      return;
+    }
     const { makeCloud, parsePlan, readRecovery, writeRecovery } =
       await import("./selfhost-update-cloud.mjs");
     const plan = parsePlan(JSON.parse(await readFile(planFile, "utf8")));
@@ -369,6 +381,11 @@ async function main() {
     if (error?.code === "EEXIST" && stage === "create the recovery file") {
       console.error(
         "Keep the existing recovery file. After Tim checks the failed attempt, use a new recovery file path to rerun deploy.",
+      );
+    }
+    if (error?.code === "EEXIST" && command === "capture") {
+      console.error(
+        "The release record already exists. Keep it and ask Tim before capturing to a new path.",
       );
     }
     if (schedulesMayBePaused) printScheduleRecovery();
