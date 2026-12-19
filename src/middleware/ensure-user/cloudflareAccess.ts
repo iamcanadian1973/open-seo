@@ -36,6 +36,53 @@ function getValidatedTeamDomain(teamDomain: string) {
   return result.origin;
 }
 
+function verifyAccessToken(
+  token: string,
+  teamDomain: string,
+  audience: string,
+  requiredClaims?: string[],
+) {
+  return jwtVerify(token, getJwks(teamDomain), {
+    issuer: teamDomain,
+    audience,
+    requiredClaims,
+  });
+}
+
+export async function verifyCloudflareAgentAccess(headers: Headers) {
+  const audience = env.AGENT_POLICY_AUD?.trim();
+  const clientId = env.AGENT_CLIENT_ID?.trim();
+  const humanAudience = env.POLICY_AUD?.trim();
+  const token = headers.get("cf-access-jwt-assertion");
+  if (
+    !env.TEAM_DOMAIN ||
+    !humanAudience ||
+    !audience ||
+    audience === humanAudience ||
+    !clientId ||
+    !token
+  ) {
+    return false;
+  }
+
+  try {
+    const { payload } = await verifyAccessToken(
+      token,
+      getValidatedTeamDomain(env.TEAM_DOMAIN),
+      audience,
+      ["exp"],
+    );
+    return (
+      payload.type === "app" &&
+      payload.common_name === clientId &&
+      payload.sub === "" &&
+      !payload.email
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function resolveCloudflareAccessContext(
   headers: Headers,
 ): Promise<EnsuredUserContext> {
@@ -74,11 +121,7 @@ export async function resolveCloudflareAccessContext(
   // it here would mislabel a DB outage as an auth-config problem.
   let payload: JWTPayload;
   try {
-    const jwks = getJwks(teamDomain);
-    ({ payload } = await jwtVerify(token, jwks, {
-      issuer: teamDomain,
-      audience: policyAud,
-    }));
+    ({ payload } = await verifyAccessToken(token, teamDomain, policyAud));
   } catch (error) {
     // The classified AppError carries operator guidance; log the raw jose
     // error too, since it is the only place the underlying cause survives.

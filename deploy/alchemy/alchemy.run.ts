@@ -16,6 +16,7 @@ import {
   requireAllowedEmails,
   workerName,
 } from "./alchemy.access.ts";
+import { renderAgentAccess } from "./agent-access.ts";
 
 // Preview hostnames are `open-seo-<stage>.<WORKERS_SUBDOMAIN>` — the naming
 // lives in alchemy.access.ts, shared with the Access wildcard the security
@@ -480,6 +481,13 @@ export default Alchemy.Stack(
     yield* requireDataForSeoCredentials(prod);
     const workersSubdomain = yield* readWorkersSubdomain({ required: false });
     const customDomain = yield* readCustomDomain(prod);
+    const agentAccess = renderAgentAccess({
+      stage,
+      authMode,
+      customDomain,
+      audience: yield* optionalVar("AGENT_POLICY_AUD"),
+      clientId: yield* optionalVar("AGENT_CLIENT_ID"),
+    });
 
     // Auth needs an absolute BETTER_AUTH_URL. Prod sets it explicitly;
     // previews derive it from the worker name and WORKERS_SUBDOMAIN.
@@ -610,6 +618,7 @@ export default Alchemy.Stack(
 
     const app = yield* Cloudflare.Worker("open-seo", {
       name: workerName(stage),
+      url: agentAccess.url,
       // Prod serves the real domains; the zone is inferred from the hostname.
       domain: prod
         ? ["app.openseo.so", "www.app.openseo.so"]
@@ -660,6 +669,7 @@ export default Alchemy.Stack(
         AUDIT_BROWSER_RENDERING: "true",
         TEAM_DOMAIN: access.teamDomain,
         POLICY_AUD: access.policyAud,
+        ...agentAccess.bindings,
 
         // Service binding to the audit worker's AuditEngine entrypoint (cancel
         // and account deletion's scratchpad wipe; env key = binding name).

@@ -35,6 +35,7 @@ export type ToolContext = {
 
 export const MCP_AUTH_CONTEXT_PROP = "openSeoAuth";
 export const MCP_ROUTE = "/mcp";
+export const MCP_AGENT_ROUTE = "/mcp/agent";
 
 // Inspect historical props before Zod strips fields that tools no longer use.
 const legacyGrant = z.object({

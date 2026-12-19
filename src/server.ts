@@ -19,7 +19,7 @@ import {
   type OpenSeoOAuthEnv,
 } from "@/server/mcp/oauth-provider";
 import { requestWithPublicOrigin } from "@/server/mcp/public-origin";
-import { MCP_ROUTE } from "@/server/mcp/context";
+import { MCP_AGENT_ROUTE, MCP_ROUTE } from "@/server/mcp/context";
 import { withPgClient } from "@/db";
 import { ENFORCED_CSP, reportOnlyCsp } from "@/server/lib/csp";
 import { withDataforseoSlots } from "@/server/lib/dataforseo/request-slots";
@@ -148,6 +148,16 @@ async function handleAppRequest(
   setRuntimeAuthMode(env.AUTH_MODE);
   const publicRequest = requestWithPublicOrigin(request);
   const pathname = new URL(publicRequest.url).pathname;
+  // Agent requests never enter the interactive/OAuth handlers or claim a
+  // self-host heartbeat. Only the Cloudflare Access deployment enables them.
+  if (pathname === MCP_AGENT_ROUTE) {
+    if (authMode !== "cloudflare_access") {
+      return new Response("Not Found", { status: 404 });
+    }
+    const { handleOpenSeoAgentMcpRequest } =
+      await import("@/server/mcp/transport");
+    return handleOpenSeoAgentMcpRequest(publicRequest, env, ctx);
+  }
   ctx.waitUntil(maybeSendSelfHostHeartbeat(pathname));
 
   // Standalone Docker operator tooling (account commands, legacy import).

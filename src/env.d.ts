@@ -57,6 +57,8 @@ declare namespace Cloudflare {
     EVERYAPP_AUDIENCE?: string;
     TEAM_DOMAIN?: string;
     POLICY_AUD?: string;
+    AGENT_POLICY_AUD?: string;
+    AGENT_CLIENT_ID?: string;
     // Flagship app holding our feature flags (src/server/lib/featureFlags.ts).
     // Bound only on hosted production; everywhere else every flag reads off.
     // oxlint-disable-next-line typescript-eslint/consistent-type-imports

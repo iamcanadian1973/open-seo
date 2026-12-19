@@ -140,7 +140,20 @@ export function instrumentMcpToolHandler<TArgs>(
   toolName: string,
   outputSchema: z.ZodType | undefined,
   handler: ToolHandler<TArgs>,
+  recordUsage = true,
 ): (args: TArgs, context: ToolContext) => Promise<CallToolResult> {
+  if (!recordUsage) {
+    // The read-only endpoint must not write usage or activation data.
+    return async (args, context) => {
+      try {
+        return await handler(args, context);
+      } catch (error) {
+        const appError = asAppError(error);
+        if (appError) throw agentFacingError(error, appError);
+        throw new AppError("INTERNAL_ERROR");
+      }
+    };
+  }
   return async (args, context) => {
     const startedAt = performance.now();
     try {

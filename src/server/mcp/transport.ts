@@ -9,12 +9,17 @@ import {
 } from "@modelcontextprotocol/server";
 import { getHostedBaseUrl } from "@/lib/auth";
 import { MCP_SCOPE } from "@/lib/oauth-resource";
-import { resolveCloudflareAccessContext } from "@/middleware/ensure-user/cloudflareAccess";
+import {
+  resolveCloudflareAccessContext,
+  verifyCloudflareAgentAccess,
+} from "@/middleware/ensure-user/cloudflareAccess";
+import { SHARED_WORKSPACE_ORGANIZATION_ID } from "@/server/auth/delegated-organization";
 import { resolveLocalNoAuthContext } from "@/middleware/ensure-user/delegated";
 import {
   createWorkersOAuthMcpProps,
   hostedWorkersOAuthMcpPropsSchema,
   isRetiredGrant,
+  MCP_AGENT_ROUTE,
   MCP_AUTH_CONTEXT_PROP,
   MCP_ROUTE,
   type McpProps,
@@ -81,8 +86,7 @@ function validateLegacyRequest(
 
 async function handleLegacyJsonRequest(
   request: Request,
-  props: McpProps,
-  supportsApps: boolean,
+  createServer: () => ReturnType<typeof createOpenSeoMcpServer>,
 ) {
   if (request.method !== "POST") {
     return withMcpCors(
@@ -105,7 +109,7 @@ async function handleLegacyJsonRequest(
   // before the request completes. JSON mode silently drops server-to-client
   // requests (sampling/elicitation) and would hang the buffered response —
   // no OpenSEO tool issues them.
-  const server = createOpenSeoMcpServer(props, supportsApps);
+  const server = createServer();
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
@@ -132,27 +136,29 @@ function createRequestHandler(
   props: McpProps,
   supportsApps: boolean,
   allowedOriginHostnames?: string[],
+  route = MCP_ROUTE,
 ) {
-  const modernHandler = createMcpHandler(
-    () => createOpenSeoMcpServer(props, supportsApps),
-    {
-      route: MCP_ROUTE,
-      allowedOriginHostnames,
-      legacy: "reject",
-      // MCP serving is strictly stateless: no notification is ever published,
-      // so refuse subscriptions/listen outright (in-band -32603 before the
-      // ack). The SSE streams it would otherwise hold open pin isolates for
-      // hours and turn every isolate death into a burst of exceededMemory
-      // request outcomes (EVE-95).
-      maxSubscriptions: 0,
-    },
-  );
+  const createServer = () =>
+    route === MCP_AGENT_ROUTE
+      ? createOpenSeoMcpServer(props, false, "agent")
+      : createOpenSeoMcpServer(props, supportsApps);
+  const modernHandler = createMcpHandler(createServer, {
+    route,
+    allowedOriginHostnames,
+    legacy: "reject",
+    // MCP serving is strictly stateless: no notification is ever published,
+    // so refuse subscriptions/listen outright (in-band -32603 before the
+    // ack). The SSE streams it would otherwise hold open pin isolates for
+    // hours and turn every isolate death into a burst of exceededMemory
+    // request outcomes (EVE-95).
+    maxSubscriptions: 0,
+  });
 
   return async (request: Request, env: unknown, ctx: ExecutionContext) => {
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: MCP_CORS_HEADERS });
     }
-    if (new URL(request.url).pathname !== MCP_ROUTE) {
+    if (new URL(request.url).pathname !== route) {
       return withMcpCors(new Response("Not Found", { status: 404 }));
     }
     if (!(await isLegacyRequest(request))) {
@@ -160,7 +166,7 @@ function createRequestHandler(
     }
 
     const rejection = validateLegacyRequest(request, allowedOriginHostnames);
-    return rejection ?? handleLegacyJsonRequest(request, props, supportsApps);
+    return rejection ?? handleLegacyJsonRequest(request, createServer);
   };
 }
 
@@ -264,4 +270,30 @@ export async function handleSelfHostedOpenSeoMcpRequest(
     env,
     ctx,
   );
+}
+
+export async function handleOpenSeoAgentMcpRequest(
+  request: Request,
+  env: unknown,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  if (!(await verifyCloudflareAgentAccess(request.headers))) {
+    return new Response("Agent access denied", { status: 401 });
+  }
+
+  const props = createWorkersOAuthMcpProps({
+    userId: "openseo-readonly-agent",
+    userEmail: "openseo-readonly-agent@example.invalid",
+    organizationId: SHARED_WORKSPACE_ORGANIZATION_ID,
+    role: "member",
+    baseUrl: getPublicOrigin(request),
+    userAgent: request.headers.get("user-agent") ?? undefined,
+  });
+
+  return createRequestHandler(
+    props,
+    false,
+    undefined,
+    MCP_AGENT_ROUTE,
+  )(request, env, ctx);
 }
