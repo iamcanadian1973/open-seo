@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { makeCloud } from "./selfhost-update-cloud.mjs";
 import {
   checkRelease,
   checkSecretNames,
@@ -111,4 +112,178 @@ test("ordinary installs still require a provider credential", () => {
     source,
     /!env\.DATAFORSEO_API_KEY\?\.trim\(\) && !env\.TREG_API_TOKEN\?\.trim\(\)/,
   );
+});
+
+function cronFixture() {
+  const crons = ["*/5 * * * *", "17 3 * * *"];
+  const appHost = "seo.digitalfusionstudios.com";
+  const plan = {
+    accountId: "synthetic-account",
+    zoneId: "synthetic-zone",
+    original,
+    source: {
+      app: { bindings: { ASSETS: "assets" }, workflows: ["app-flow"] },
+      audit: { bindings: {}, workflows: ["audit-flow"] },
+    },
+    names: { app: ["APP_KEY"], audit: ["AUDIT_KEY"] },
+    team: "synthetic.cloudflareaccess.com",
+    targets: {
+      ...metadata.targets,
+      appDomains: [appHost],
+      auditDomains: [],
+      appRoutes: [],
+      auditRoutes: [],
+      appWorkersDev: false,
+      auditWorkersDev: false,
+      appPreviews: false,
+      auditPreviews: false,
+    },
+  };
+  const recovery = {
+    original,
+    appCrons: crons,
+    bookmark: "synthetic-bookmark",
+    staged: { app: "app-after", audit: "audit-after" },
+  };
+  const state = {
+    crons: [...crons].reverse(),
+    active: { ...original },
+    hasAppSecret: true,
+  };
+  const actions = [];
+  const vendor = {
+    async openSeoRequest(_cfg, resource, options, query, guard) {
+      const { method, body } = options;
+      const role = resource.includes("selfhost-audit") ? "audit" : "app";
+      let result;
+      if (method === "PUT" && resource.endsWith("/schedules")) {
+        assert.equal(role, "app");
+        const schedules = JSON.parse(body);
+        actions.push(["update schedules", schedules]);
+        state.crons = schedules.map(({ cron }) => cron);
+        result = { schedules };
+      } else if (resource.endsWith("/schedules")) {
+        result = {
+          schedules:
+            role === "app" ? state.crons.map((cron) => ({ cron })) : [],
+        };
+      } else if (resource.endsWith("/time_travel/bookmark")) {
+        actions.push("bookmark");
+        result = { bookmark: "01234567-89ab" };
+      } else if (resource.endsWith("/time_travel/restore")) {
+        actions.push("restore database");
+        assert.equal(query.get("bookmark"), recovery.bookmark);
+        result = {};
+      } else if (resource.endsWith("/deployments")) {
+        if (method === "POST") {
+          actions.push("restore " + role);
+          result = JSON.parse(body);
+          state.active[role] = result.versions[0].version_id;
+        } else {
+          result = {
+            deployments: [
+              {
+                versions: [{ version_id: state.active[role], percentage: 100 }],
+              },
+            ],
+          };
+        }
+      } else if (resource.endsWith("/versions")) {
+        result = {
+          items: [{ id: recovery.staged[role] }, { id: original[role] }],
+        };
+      } else if (resource.endsWith("/subdomain")) {
+        result = { enabled: false, previews_enabled: false };
+      } else if (resource.endsWith("/workers/domains")) {
+        result = [{ service: "open-seo-selfhost", hostname: appHost }];
+      } else if (
+        resource.endsWith("/workers/routes") ||
+        resource.endsWith("/instances")
+      ) {
+        result = [];
+      } else if (resource.endsWith("/secrets")) {
+        result =
+          role === "app" && !state.hasAppSecret
+            ? []
+            : plan.names[role].map((name) => ({ name, type: "secret_text" }));
+      } else if (resource.endsWith("/d1/database/database")) {
+        result = {
+          uuid: plan.targets.database,
+          name: "open-seo-db-selfhost",
+          version: "production",
+        };
+      } else if (resource.endsWith("/access/apps/access")) {
+        result = {
+          id: plan.targets.access,
+          aud: plan.targets.audience,
+          type: "self_hosted",
+          domain: appHost,
+        };
+      } else {
+        assert.equal(resource, "/accounts/" + plan.accountId);
+        result = { id: plan.accountId };
+      }
+      return guard(method, resource)(
+        200,
+        JSON.stringify({ success: true, result }),
+      );
+    },
+  };
+  const cloud = makeCloud(plan, () => {}, {
+    vendor,
+    wait: async (ms) => actions.push(["drain", ms]),
+    fetchGate: async () => Response.redirect("https://" + plan.team),
+  });
+  return { actions, cloud, crons, recovery, state };
+}
+
+test("the two app schedules stay paused through verification and are restored exactly", async () => {
+  const { actions, cloud, crons, recovery, state } = cronFixture();
+  assert.deepEqual(await cloud.readOriginalSchedules(), crons);
+  await cloud.pauseSchedules(crons);
+  await cloud.bookmark();
+  assert.deepEqual(state.crons, []);
+  state.active = { ...recovery.staged };
+  state.hasAppSecret = false;
+  await assert.rejects(cloud.verify(recovery), /Missing secret names: APP_KEY/);
+  assert.deepEqual(state.crons, []);
+  state.hasAppSecret = true;
+  await cloud.verify(recovery);
+  await cloud.verify(recovery);
+  assert.deepEqual(actions, [
+    ["update schedules", []],
+    ["drain", 1_800_000],
+    "bookmark",
+    ["update schedules", crons.map((cron) => ({ cron }))],
+  ]);
+  assert.deepEqual(state.crons, crons);
+});
+
+test("rollback pauses the schedules again and restores them only after the original release", async () => {
+  const { actions, cloud, crons, recovery, state } = cronFixture();
+  state.active = { ...recovery.staged };
+  await cloud.rollback(recovery);
+  assert.deepEqual(state.crons, []);
+  assert.equal(recovery.restored, true);
+  await cloud.restoreSchedules(recovery);
+  assert.deepEqual(actions, [
+    ["update schedules", []],
+    ["drain", 1_800_000],
+    "restore database",
+    "restore audit",
+    "restore app",
+    ["update schedules", crons.map((cron) => ({ cron }))],
+  ]);
+});
+
+test("schedule recovery can resume before a bookmark and refuses to overwrite schedule drift", async () => {
+  const { actions, cloud, crons, recovery, state } = cronFixture();
+  const interrupted = { original, appCrons: recovery.appCrons };
+  state.crons = [crons[0]];
+  await assert.rejects(cloud.pauseSchedules(crons));
+  await assert.rejects(cloud.restoreSchedules(interrupted));
+  assert.deepEqual(actions, []);
+  state.crons = [];
+  await cloud.restoreSchedules(interrupted);
+  assert.deepEqual(state.crons, crons);
 });

@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { z } from "zod";
@@ -57,6 +58,16 @@ const names = z.string().regex(/^[A-Za-z_][A-Za-z_0-9]{0,63}$/);
 const bindingType = z.string().regex(/^[a-z][a-z_0-9]{0,31}$/);
 const suffixName = z.string().regex(/^[a-z0-9-]{1,64}$/i);
 const bookmark = z.string().regex(/^[a-f0-9-]{12,128}$/i);
+const appCrons = ["*/5 * * * *", "17 3 * * *"];
+const cron = z.enum(appCrons);
+const scheduleList = z
+  .object({ schedules: z.array(z.object({ cron })) })
+  .transform(({ schedules }) => schedules.map(({ cron }) => cron).sort());
+const savedCrons = z
+  .array(cron)
+  .refine((items) => isDeepStrictEqual([...items].sort(), appCrons));
+// Cloudflare allows 15 minutes for propagation and 15 minutes per invocation.
+const scheduleDrainMs = 30 * 60_000;
 const workflows = {
   app: [
     "rank-check-workflow-selfhost",
@@ -65,23 +76,67 @@ const workflows = {
   ],
   audit: ["site-audit-workflow-selfhost"],
 };
-const optionalPlainNames = [
-  "BYPASS_EMAIL_VERIFICATION",
-  "OPENROUTER_BASE_URL",
-  "OPENROUTER_MODEL",
-  "META_PIXEL_ID",
-  "LOOPS_TRANSACTIONAL_VERIFY_EMAIL_ID",
-  "LOOPS_TRANSACTIONAL_RESET_PASSWORD_ID",
-  "LOOPS_TRANSACTIONAL_INVITATION_ID",
-  "LOOPS_PRODUCT_UPDATES_LIST_ID",
-  "LOOPS_TRANSACTIONAL_ACCOUNT_DELETION_ID",
-  "POSTHOG_PUBLIC_KEY",
-  "POSTHOG_HOST",
-  "POSTHOG_PROJECT_ID",
-  "TURNSTILE_SITE_KEY",
-  "TRUSTPILOT_BUSINESS_UNIT_ID",
-  "TRUSTPILOT_BUSINESS_USER_ID",
-];
+const optionalText = (pattern) => (value) =>
+  value === "" || pattern.test(value);
+const flag = optionalText(/^(?:true|false|yes|no|on|off|0|1)$/i);
+const numericId = optionalText(/^\d{1,20}$/);
+const loopsId = optionalText(/^(?:c[a-z0-9]{23,25}|\d{1,20})$/);
+const trustpilotId = optionalText(/^[a-f0-9]{24}$/i);
+const secretLike =
+  /\b(?:sk|rk|pk|ghp|gho|ghs|github_pat|xox[baprs]|AIza|eyJ|bearer)[-_\s]?[a-z0-9_-]{12,}|[a-z0-9]{30,}/i;
+const label = (value) =>
+  /^[a-z0-9._:/ -]{0,100}$/i.test(value) && !secretLike.test(value);
+function publicUrl(value) {
+  if (!value) return true;
+  if (!/^https?:\/\/[a-z0-9.:/_[\]-]+$/i.test(value) || secretLike.test(value))
+    return false;
+  const url = URL.parse(value);
+  return Boolean(url?.hostname);
+}
+
+export function receiptPlainSettings(plan) {
+  // Plain bindings in deploy/alchemy/alchemy.run.ts and agent-access.ts.
+  // Explicit public identifier formats and reviewed release metadata can be
+  // retained. Arbitrary strings, URL credentials and JSON stay out.
+  return {
+    SERP_PROVIDER: optionalText(/^(?:cloro|dataforseo)$/i),
+    BYPASS_EMAIL_VERIFICATION: flag,
+    GOOGLE_CLIENT_ID: optionalText(
+      /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/i,
+    ),
+    OPENAI_SIWC_CLIENT_ID: optionalText(/^oaiapp_[a-z0-9]+$/i),
+    OPENROUTER_BASE_URL: publicUrl,
+    OPENROUTER_MODEL: label,
+    META_PIXEL_ID: numericId,
+    LOOPS_TRANSACTIONAL_VERIFY_EMAIL_ID: loopsId,
+    LOOPS_TRANSACTIONAL_RESET_PASSWORD_ID: loopsId,
+    LOOPS_TRANSACTIONAL_INVITATION_ID: loopsId,
+    LOOPS_PRODUCT_UPDATES_LIST_ID: loopsId,
+    LOOPS_TRANSACTIONAL_ACCOUNT_DELETION_ID: loopsId,
+    LOOPS_WEEKLY_REPORT_EVENT_NAME: label,
+    POSTHOG_PUBLIC_KEY: optionalText(/^phc_[a-z0-9]+$/i),
+    POSTHOG_HOST: publicUrl,
+    POSTHOG_PROJECT_ID: numericId,
+    POSTHOG_API_HOST: publicUrl,
+    TURNSTILE_SITE_KEY: optionalText(/^0x4[a-z0-9_-]+$/i),
+    TRUSTPILOT_BUSINESS_UNIT_ID: trustpilotId,
+    TRUSTPILOT_BUSINESS_USER_ID: trustpilotId,
+    TRUSTPILOT_TEMPLATE_ID: trustpilotId,
+    OPENSEO_TELEMETRY_DISABLED: flag,
+    AUTH_MODE: "cloudflare_access",
+    DATABASE_PROVIDER: "d1",
+    BETTER_AUTH_URL: "https://" + host,
+    AUDIT_BROWSER_RENDERING: "true",
+    TEAM_DOMAIN: plan.team,
+    POLICY_AUD: plan.targets.audience,
+    AGENT_POLICY_AUD: optionalText(/^[a-f0-9]{64}$/i),
+    AGENT_CLIENT_ID: optionalText(/^[a-f0-9]{32}\.access$/i),
+    ALCHEMY_PHASE: "runtime",
+    ALCHEMY_STACK_NAME: "open-seo",
+    ALCHEMY_STAGE: "selfhost",
+    ALCHEMY_CLOUDFLARE_ACCOUNT_ID: plan.accountId,
+  };
+}
 const pair = (value) => z.strictObject({ app: value, audit: value });
 const target = z.strictObject({
   database: z.uuid(),
@@ -114,8 +169,9 @@ const journal = z.strictObject({
   original: pair(z.uuid()),
   database: z.uuid(),
   staged: pair(z.uuid()).optional(),
-  bookmark,
-  capturedAt: z.iso.datetime(),
+  appCrons: savedCrons,
+  bookmark: bookmark.optional(),
+  capturedAt: z.iso.datetime().optional(),
   restored: z.boolean().optional(),
 });
 
@@ -268,8 +324,11 @@ function assetResponse(phase, hashes) {
   };
 }
 
-export function makeCloud(plan, describe) {
-  const vendor = require("wrangler");
+export function makeCloud(
+  plan,
+  describe,
+  { vendor = require("wrangler"), wait = delay, fetchGate = fetch } = {},
+) {
   requireMatch(typeof vendor.openSeoRequest === "function");
   const cfg = { account_id: plan.accountId };
   const account = "/accounts/" + plan.accountId;
@@ -282,19 +341,7 @@ export function makeCloud(plan, describe) {
       bindingLayout(role, plan.source[role].bindings),
     ]),
   );
-  const plain = {
-    ...Object.fromEntries(optionalPlainNames.map((name) => [name, ""])),
-    AUTH_MODE: "cloudflare_access",
-    DATABASE_PROVIDER: "d1",
-    BETTER_AUTH_URL: "https://" + host,
-    AUDIT_BROWSER_RENDERING: "true",
-    TEAM_DOMAIN: plan.team,
-    POLICY_AUD: plan.targets.audience,
-    ALCHEMY_PHASE: "runtime",
-    ALCHEMY_STACK_NAME: "open-seo",
-    ALCHEMY_STAGE: "selfhost",
-    ALCHEMY_CLOUDFLARE_ACCOUNT_ID: plan.accountId,
-  };
+  const plain = receiptPlainSettings(plan);
   const request = (name, resource, method = "GET", data, query) =>
     vendor.openSeoRequest(
       cfg,
@@ -378,7 +425,7 @@ export function makeCloud(plan, describe) {
 
   async function checkGate() {
     describe("check the OpenSEO Access sign-in redirect");
-    const response = await fetch("https://" + host + "/api/health", {
+    const response = await fetchGate("https://" + host + "/api/health", {
       redirect: "manual",
       signal: AbortSignal.timeout(10_000),
     });
@@ -563,18 +610,69 @@ export function makeCloud(plan, describe) {
     );
   }
 
-  async function checkWorkflows() {
+  async function readSchedules(role) {
+    const result = await request(
+      "schedule metadata",
+      workerPath(role) + "/schedules",
+    );
+    return scheduleList.parse(result);
+  }
+
+  async function updateAppSchedules(crons) {
+    const result = await request(
+      "schedule update",
+      workerPath("app") + "/schedules",
+      "PUT",
+      json(crons.map((cron) => ({ cron }))),
+    );
+    requireMatch(isDeepStrictEqual(scheduleList.parse(result), crons));
+    requireMatch(isDeepStrictEqual(await readSchedules("app"), crons));
+  }
+
+  async function readOriginalSchedules() {
+    await checkGate();
+    describe("record the two reviewed OpenSEO schedules");
+    requireMatch((await readSchedules("audit")).length === 0);
+    return savedCrons.parse(await readSchedules("app"));
+  }
+
+  async function pauseSchedules(original, allowAlreadyPaused = false) {
+    describe("pause the two OpenSEO schedules");
+    requireMatch((await readSchedules("audit")).length === 0);
+    const current = await readSchedules("app");
+    if (isDeepStrictEqual(current, original)) {
+      await updateAppSchedules([]);
+    } else {
+      requireMatch(allowAlreadyPaused && current.length === 0);
+    }
+    describe("wait for schedule removal and in-flight cron invocations");
+    await wait(scheduleDrainMs);
+  }
+
+  async function restoreSchedules(recovery) {
+    const { targets, active } = await metadata();
+    requireMatch(isDeepStrictEqual(targets, plan.targets));
+    const expected =
+      recovery.restored || !recovery.staged
+        ? recovery.original
+        : recovery.staged;
+    requireMatch(isDeepStrictEqual(active, expected));
+    describe("restore and verify the two OpenSEO schedules");
+    requireMatch((await readSchedules("audit")).length === 0);
+    const current = await readSchedules("app");
+    if (isDeepStrictEqual(current, recovery.appCrons)) return;
+    requireMatch(current.length === 0);
+    await updateAppSchedules(recovery.appCrons);
+  }
+
+  async function checkWorkflows(includeWeekly = false) {
     describe("check for background OpenSEO workflow writes");
     for (const role of roles) {
-      // Closing browsers does not stop the five-minute audit/rank cron.
-      // Require the owner to establish a quiet window. This command never
-      // changes schedules and never restores D1 while a trigger is enabled.
-      const { schedules } = await request(
-        "schedule metadata",
-        workerPath(role) + "/schedules",
-      );
-      requireMatch(Array.isArray(schedules) && schedules.length === 0);
-      for (const workflow of plan.source[role].workflows) {
+      requireMatch((await readSchedules(role)).length === 0);
+      const workflowNames = [...plan.source[role].workflows];
+      if (role === "app" && includeWeekly)
+        workflowNames.push(layouts.app.WEEKLY_REPORT_WORKFLOW.name);
+      for (const workflow of workflowNames) {
         for (const status of [
           "queued",
           "running",
@@ -619,25 +717,29 @@ export function makeCloud(plan, describe) {
       checkSecretNames(plan.names[role], entries);
     }
     await checkGate();
+    await restoreSchedules(recovery);
   }
 
   async function rollback(recovery) {
     describe("verify the recovery database and Worker versions");
-    const observed = await metadata();
-    requireMatch(
-      isDeepStrictEqual(observed.targets, plan.targets) &&
-        recovery.staged &&
-        !recovery.restored,
-    );
-    for (const role of roles) {
-      requireMatch(
-        [recovery.original[role], recovery.staged[role]].includes(
-          observed.active[role],
-        ),
-      );
-      requireMatch(observed.versions[role].includes(recovery.original[role]));
-    }
-    await checkWorkflows();
+    requireMatch(recovery.bookmark && recovery.staged && !recovery.restored);
+    const checkRecoveryTarget = async () => {
+      const observed = await metadata();
+      requireMatch(isDeepStrictEqual(observed.targets, plan.targets));
+      for (const role of roles) {
+        requireMatch(
+          [recovery.original[role], recovery.staged[role]].includes(
+            observed.active[role],
+          ),
+        );
+        requireMatch(observed.versions[role].includes(recovery.original[role]));
+      }
+      return observed.active;
+    };
+    const active = await checkRecoveryTarget();
+    await pauseSchedules(recovery.appCrons, true);
+    requireMatch(isDeepStrictEqual(await checkRecoveryTarget(), active));
+    await checkWorkflows(active.app === recovery.staged.app);
     describe("restore the recorded D1 bookmark");
     await request(
       "D1 restore",
@@ -658,6 +760,9 @@ export function makeCloud(plan, describe) {
     upload,
     migrate,
     activate,
+    readOriginalSchedules,
+    pauseSchedules,
+    restoreSchedules,
     bookmark: recoveryBookmark,
     verify,
     rollback,

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { freezeWorkerRequest } from "./selfhost-update-cloud.mjs";
+import {
+  freezeWorkerRequest,
+  receiptPlainSettings,
+} from "./selfhost-update-cloud.mjs";
 import {
   bindingLayout,
   cloudflareResponse,
@@ -116,6 +120,57 @@ test("credentials, unexpected values, failures and malformed replies never escap
       ),
     (error) => error.message === "Cloudflare secrets response was rejected.",
   );
+});
+
+test("configured Alchemy plain vars accept safe overrides and reject unknown names or credential-shaped values", () => {
+  const settings = receiptPlainSettings({ targets: {} });
+  const config = readFileSync(
+    new URL("../deploy/alchemy/alchemy.run.ts", import.meta.url),
+    "utf8",
+  );
+  const [dataEnv] = config.split("const dataEnv = {")[1].split("\n};");
+  const configuredNames = [...dataEnv.matchAll(/(\w+):\s+optionalVar\(/g)].map(
+    ([, name]) => name,
+  );
+  assert.ok(configuredNames.includes("SERP_PROVIDER"));
+  for (const name of configuredNames)
+    assert.equal(typeof settings[name], "function", name);
+
+  const parse = cloudflareResponse("upload", settings);
+  const values = {
+    SERP_PROVIDER: "cloro",
+    OPENROUTER_BASE_URL: "https://models.example/v1",
+    OPENROUTER_MODEL: "openai/gpt-5.6-luna",
+  };
+  const entries = Object.entries(values).map(([name, text]) => ({
+    name,
+    type: "plain_text",
+    text,
+  }));
+  assert.deepEqual(
+    parse(200, upload(entries)).bindings,
+    entries.map(({ name, type }) => ({ name, type })),
+  );
+  assert.throws(
+    () =>
+      parse(
+        200,
+        upload([{ name: "UNKNOWN_VAR", type: "plain_text", text: marker }]),
+      ),
+    (error) =>
+      /unreviewed plain variable/.test(error.message) &&
+      !error.message.includes(marker),
+  );
+  for (const [name, text] of [
+    ["SERP_PROVIDER", marker],
+    ["OPENROUTER_MODEL", marker],
+    ["OPENROUTER_BASE_URL", "https://models.example/v1?token=" + marker],
+  ]) {
+    assert.throws(
+      () => parse(200, upload([{ name, type: "plain_text", text }])),
+      (error) => error.message === "Cloudflare upload response was rejected.",
+    );
+  }
 });
 
 test("the Wrangler transport rejects an echoed key before CLI diagnostics", async (t) => {

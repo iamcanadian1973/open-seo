@@ -1,4 +1,5 @@
 import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 
@@ -103,6 +104,7 @@ function secretList(entries) {
 }
 
 class MissingSecretNames extends Error {}
+class UnknownPlainSetting extends Error {}
 
 export function checkSecretNames(expected, entries) {
   const names = new Set(secretList(entries).map(({ name }) => name));
@@ -130,14 +132,17 @@ function uploadReceipt(result, plain) {
         const isPlain =
           (entry.type === "plain_text" && field === "text") ||
           (entry.type === "json" && field === "json");
-        const publicGoogleId =
-          entry.name === "GOOGLE_CLIENT_ID" &&
-          typeof value === "string" &&
-          /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/i.test(value);
+        if (isPlain && !Object.hasOwn(plain, entry.name)) {
+          throw new UnknownPlainSetting(
+            "The Worker upload returned an unreviewed plain variable. Ask Tim to check the expected variable names in the guide before retrying.",
+          );
+        }
+        const expected = plain[entry.name];
         const knownValue =
-          Object.hasOwn(plain, entry.name) &&
-          isDeepStrictEqual(plain[entry.name], value);
-        if (!isPlain || !(knownValue || publicGoogleId)) {
+          typeof expected === "function"
+            ? typeof value === "string" && expected(value)
+            : isDeepStrictEqual(expected, value);
+        if (!isPlain || !knownValue) {
           throw new Error("Unexpected setting value.");
         }
       } else if (
@@ -170,7 +175,8 @@ export function cloudflareResponse(stage, plain = {}) {
       if (stage === "upload") return uploadReceipt(response.result, plain);
       if (stage === "secrets") return secretList(response.result);
       return response.result;
-    } catch {
+    } catch (error) {
+      if (error instanceof UnknownPlainSetting) throw error;
       throw new Error("Cloudflare " + stage + " response was rejected.");
     }
   };
@@ -199,6 +205,7 @@ export async function runUpdate(plan, cloud) {
   await refresh();
   const prepared = await cloud.prepare();
   await cloud.saveRecovery();
+  await refresh();
   const assets = await cloud.stageAssets(prepared);
   const forms = await cloud.freeze(prepared, assets);
   invariant(
@@ -227,13 +234,19 @@ export async function runUpdate(plan, cloud) {
 async function main() {
   const [command, planFile, recoveryFile, ...extra] = process.argv.slice(2);
   if (
-    !["preflight", "deploy", "verify", "rollback"].includes(command) ||
+    ![
+      "preflight",
+      "deploy",
+      "verify",
+      "rollback",
+      "restore-schedules",
+    ].includes(command) ||
     !planFile ||
     !recoveryFile ||
     extra.length
   ) {
     console.error(
-      "Usage: node scripts/selfhost-update.mjs <preflight|deploy|verify|rollback> <reviewed-plan.json> <recovery.json>",
+      "Usage: node scripts/selfhost-update.mjs <preflight|deploy|verify|rollback|restore-schedules> <reviewed-plan.json> <recovery.json>",
     );
     process.exitCode = 1;
     return;
@@ -247,6 +260,22 @@ async function main() {
   delete process.env.CLOUDFLARE_API_BASE_URL;
 
   let stage = "read the reviewed plan";
+  const printScheduleRecovery = () => {
+    const args = [
+      process.execPath,
+      resolve(process.argv[1]),
+      "restore-schedules",
+      resolve(planFile),
+      resolve(recoveryFile),
+    ];
+    console.error(
+      "If the update stops, ask Tim before running this schedule recovery command:",
+    );
+    console.error(
+      args.map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'").join(" "),
+    );
+  };
+  let schedulesMayBePaused = false;
   try {
     const { makeCloud, parsePlan, readRecovery, writeRecovery } =
       await import("./selfhost-update-cloud.mjs");
@@ -266,17 +295,27 @@ async function main() {
       await runUpdate(plan, {
         ...cloud,
         saveRecovery: async () => {
+          const appCrons = await cloud.readOriginalSchedules();
           recovery = {
             original: plan.original,
             database: plan.targets.database,
-            bookmark: await cloud.bookmark(),
-            capturedAt: new Date().toISOString(),
+            appCrons,
           };
+          stage = "create the recovery file";
           await writeFile(
             recoveryFile,
             JSON.stringify(recovery, null, 2) + "\n",
             { mode: 0o600, flag: "wx" },
           );
+          printScheduleRecovery();
+          schedulesMayBePaused = true;
+          console.log(
+            "Pausing scheduled jobs. Allow 30 minutes before the database check.",
+          );
+          await cloud.pauseSchedules(appCrons);
+          recovery.bookmark = await cloud.bookmark();
+          recovery.capturedAt = new Date().toISOString();
+          await writeRecovery(recoveryFile, recovery);
         },
         recordStaged: async (staged) => {
           recovery.staged = staged;
@@ -289,18 +328,32 @@ async function main() {
       return;
     }
 
+    stage = "read the recovery file";
     const recovery = await readRecovery(recoveryFile, plan);
+    schedulesMayBePaused = true;
+    if (command === "restore-schedules") {
+      await cloud.restoreSchedules(recovery);
+      console.log(
+        "Both scheduled jobs are back. Wait for Tim before reopening OpenSEO.",
+      );
+      return;
+    }
     if (command === "rollback") {
+      printScheduleRecovery();
+      console.log(
+        "Checking that scheduled jobs have had 30 minutes to finish before rollback.",
+      );
       await cloud.rollback(recovery);
       await writeRecovery(recoveryFile, recovery);
+      await cloud.restoreSchedules(recovery);
       console.log(
-        "Original database and Workers restored. Keep OpenSEO paused and run verification.",
+        "Original database, Workers and scheduled jobs restored. Keep OpenSEO paused and run verification.",
       );
       return;
     }
     await cloud.verify(recovery);
     console.log(
-      "Both Workers' required secret names and release metadata passed. Finish the app sign-in check before reopening.",
+      "Both Workers passed verification and both scheduled jobs are back. Finish the app sign-in check before reopening.",
     );
   } catch (error) {
     console.error(
@@ -308,7 +361,17 @@ async function main() {
         stage +
         ". Keep the app paused and tell the release manager.",
     );
-    if (error instanceof MissingSecretNames) console.error(error.message);
+    if (
+      error instanceof MissingSecretNames ||
+      error instanceof UnknownPlainSetting
+    )
+      console.error(error.message);
+    if (error?.code === "EEXIST" && stage === "create the recovery file") {
+      console.error(
+        "Keep the existing recovery file. After Tim checks the failed attempt, use a new recovery file path to rerun deploy.",
+      );
+    }
+    if (schedulesMayBePaused) printScheduleRecovery();
     process.exitCode = 1;
   }
 }
