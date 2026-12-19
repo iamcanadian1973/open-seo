@@ -36,10 +36,12 @@ type AiVisibilityPayload = (
   customer: BillingCustomerContext;
 };
 
-// Metered and paid steps run once: a retry could post (and bill) twice.
+// Metered and paid steps run once: a retry could post (and bill) twice. The
+// timeout leaves room for a credit hold and settle that each wait out an
+// Autumn outage (untilAutumnAnswers).
 const SINGLE_ATTEMPT = {
   retries: { limit: 0, delay: "1 second" as const },
-  timeout: "2 minutes" as const,
+  timeout: "5 minutes" as const,
 };
 // Steps that only read and write our own rows are free and safe to repeat, so
 // an engine failure on one attempt does not fail the run.
@@ -54,7 +56,7 @@ const COLLECT_STEP = {
   timeout: "5 minutes" as const,
 };
 // Live answers are billed per call, so a live step runs once too. It waits for
-// up to 6 answers, each up to 120 seconds, and asks a failed answer up to 3
+// up to 6 answers, each up to 160 seconds, and asks a failed answer up to 3
 // times.
 const LIVE_STEP = { ...SINGLE_ATTEMPT, timeout: "10 minutes" as const };
 // Standard-queue answers usually arrive within minutes. Cumulative waits are

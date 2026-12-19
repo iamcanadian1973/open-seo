@@ -61,6 +61,14 @@ describe("MCP tool input the SDK rejects", () => {
       },
       fields: ["updates.*"],
     },
+    {
+      tool: "get_serp_results",
+      args: {
+        projectId: "project_test",
+        queries: [{ keyword: "secret-keyword", languageCode: "secret-lang" }],
+      },
+      fields: ["queries.*.languageCode"],
+    },
   ])(
     "reports $tool by field path, without what the caller sent",
     async ({ tool, args, fields }) => {

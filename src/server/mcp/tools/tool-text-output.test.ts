@@ -5,14 +5,15 @@ import * as researchTools from "./dataforseo-research-tools";
 import { getBacklinksOverviewTool } from "./get-backlinks-overview";
 import { getDomainKeywordSuggestionsTool } from "./get-domain-keyword-suggestions";
 import {
-  getGoogleAnalyticsOrganicLandingPagesTool,
-  getGoogleAnalyticsOrganicOverviewTool,
+  getAnalyticsOrganicLandingPagesTool,
+  getAnalyticsOrganicOverviewTool,
   getGoogleAnalyticsPagePerformanceTool,
-  getGoogleAnalyticsTrafficAcquisitionTool,
-} from "./google-analytics-tools";
+  getAnalyticsTrafficAcquisitionTool,
+} from "./analytics-tools";
 import { getRankTrackerTool } from "./get-rank-tracker";
 import { getBusinessUpdatesTool } from "./local-seo-tools";
 import { makeToolContext, textContent } from "./tool-test-support";
+import { rankCheckUnsupportedLocationError } from "@/shared/rank-tracking";
 import { makeGa4ReportResult } from "@/server/features/ga4/services/ga4-test-fixtures";
 import type * as backlinksTargetModule from "@/server/lib/dataforseoBacklinksTarget";
 
@@ -22,7 +23,8 @@ import type * as backlinksTargetModule from "@/server/lib/dataforseoBacklinksTar
 // the wrong field, which would render a table of only "—".
 
 const mocks = vi.hoisted(() => ({
-  getProjectForOrganization: vi.fn(),
+  getProjectAnalytics: vi.fn(),
+  getAccessibleProject: vi.fn(),
   createDataforseoClient: vi.fn(),
   fetchBusinessDataTaskResult: vi.fn(),
   profileOverview: vi.fn(),
@@ -35,6 +37,14 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("cloudflare:workers", () => ({ env: {} }));
+vi.mock(
+  "@/server/features/analytics/services/AnalyticsConnectionService",
+  () => ({
+    AnalyticsConnectionService: {
+      getProjectAnalytics: mocks.getProjectAnalytics,
+    },
+  }),
+);
 vi.mock("@/server/lib/dataforseo", async () => {
   // Real target normalizer (pure, leaf module) so scope resolution in the
   // backlinks tools matches production.
@@ -49,7 +59,7 @@ vi.mock("@/server/lib/dataforseo", async () => {
 });
 vi.mock("@/server/features/projects/services/ProjectService", () => ({
   ProjectService: {
-    getProjectForOrganization: mocks.getProjectForOrganization,
+    getAccessibleProject: mocks.getAccessibleProject,
   },
 }));
 vi.mock("@/server/features/backlinks/services/BacklinksService", () => ({
@@ -80,7 +90,10 @@ const toolContext = makeToolContext();
 
 describe("MCP tool text output (service-backed tools)", () => {
   beforeEach(() => {
-    mocks.getProjectForOrganization.mockResolvedValue({
+    mocks.getProjectAnalytics.mockResolvedValue({
+      provider: "google_analytics",
+    });
+    mocks.getAccessibleProject.mockResolvedValue({
       id: "project_1",
       locationCode: 2840,
       languageCode: "en",
@@ -178,6 +191,43 @@ describe("MCP tool text output (service-backed tools)", () => {
     expect(out).toContain("seo tools | 3 | 5 | 7 | —");
   });
 
+  it("get_rank_tracker says a late scheduled check is queued", async () => {
+    const config = {
+      id: "tracker_1",
+      domain: "example.com",
+      isActive: true,
+      scheduleInterval: "weekly",
+      nextCheckAt: "2026-01-05T07:38:00.000Z",
+      lastSkipReason: null,
+    };
+    mocks.getTracker.mockResolvedValue({
+      config,
+      results: { run: null, rows: [] },
+    });
+    mocks.getConfigs.mockResolvedValue([
+      { ...config, scheduledCheckQueued: true },
+    ]);
+
+    const detail = await getRankTrackerTool.handler(
+      { projectId: "project_1", trackerId: "tracker_1" },
+      toolContext,
+    );
+    const list = await getRankTrackerTool.handler(
+      { projectId: "project_1" },
+      toolContext,
+    );
+
+    expect(textContent(detail)).toContain(
+      "Scheduled check: queued since 2026-01-05T07:38:00.000Z. It will start on its own when we have capacity.",
+    );
+    expect(detail.structuredContent).toMatchObject({
+      config: { scheduledCheckQueued: true },
+    });
+    expect(textContent(list)).toContain(
+      "weekly | queued since 2026-01-05T07:38:00.000Z",
+    );
+  });
+
   it("get_rank_tracker pages through every removal id in a large tracker", async () => {
     const rows = Array.from({ length: 230 }, (_, index) => ({
       keyword: `keyword ${String(index).padStart(3, "0")}`,
@@ -255,6 +305,11 @@ describe("MCP tool text output (service-backed tools)", () => {
       status: "failed",
       errorMessage: "AppError: Insufficient credits for rank check",
       text: "Latest run: failed — INSUFFICIENT_CREDITS",
+    },
+    {
+      status: "failed",
+      errorMessage: rankCheckUnsupportedLocationError(2643),
+      text: `Latest run: failed — ${rankCheckUnsupportedLocationError(2643)}`,
     },
     {
       status: "completed",
@@ -373,7 +428,7 @@ describe("MCP tool text output (service-backed tools)", () => {
     );
   });
 
-  it("get_google_analytics_organic_landing_pages renders every fetched row and points at offset paging", async () => {
+  it("get_analytics_organic_landing_pages renders every fetched row and points at offset paging", async () => {
     const rows = Array.from({ length: 16 }, (_, index) => ({
       hostName: "example.com",
       landingPage: `/p/${index + 1}`,
@@ -392,7 +447,7 @@ describe("MCP tool text output (service-backed tools)", () => {
       }),
     );
 
-    const result = await getGoogleAnalyticsOrganicLandingPagesTool.handler(
+    const result = await getAnalyticsOrganicLandingPagesTool.handler(
       { projectId: "project_1", limit: 16, offset: 0 },
       toolContext,
     );
@@ -439,7 +494,7 @@ describe("MCP tool text output (service-backed tools)", () => {
     [
       "organic_landing_pages names Organic Search without a channel argument",
       () =>
-        getGoogleAnalyticsOrganicLandingPagesTool.handler(
+        getAnalyticsOrganicLandingPagesTool.handler(
           { projectId: "project_1", limit: 100, offset: 0 },
           toolContext,
         ),
@@ -449,7 +504,7 @@ describe("MCP tool text output (service-backed tools)", () => {
     [
       "organic_landing_pages states an end-date clamp",
       () =>
-        getGoogleAnalyticsOrganicLandingPagesTool.handler(
+        getAnalyticsOrganicLandingPagesTool.handler(
           { projectId: "project_1", limit: 100, offset: 0 },
           toolContext,
         ),
@@ -459,7 +514,7 @@ describe("MCP tool text output (service-backed tools)", () => {
     [
       "traffic_acquisition does not mention Organic Search when empty",
       () =>
-        getGoogleAnalyticsTrafficAcquisitionTool.handler(
+        getAnalyticsTrafficAcquisitionTool.handler(
           {
             projectId: "project_1",
             breakdown: "channel_group",
@@ -485,7 +540,7 @@ describe("MCP tool text output (service-backed tools)", () => {
     expect(textContent(await call())).toEqual(expected);
   });
 
-  it("get_google_analytics_organic_overview states a truncated trend and names Organic Search when there is no current row", async () => {
+  it("get_analytics_organic_overview states a truncated trend and names Organic Search when there is no current row", async () => {
     mocks.getOrganicOverview.mockResolvedValue({
       status: "ok",
       request: {
@@ -500,7 +555,7 @@ describe("MCP tool text output (service-backed tools)", () => {
       diagnostics: [],
     });
 
-    const result = await getGoogleAnalyticsOrganicOverviewTool.handler(
+    const result = await getAnalyticsOrganicOverviewTool.handler(
       { projectId: "project_1", trend: "daily" },
       toolContext,
     );

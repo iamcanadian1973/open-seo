@@ -2,11 +2,8 @@ import { z } from "zod";
 import type { EnsuredUserContext } from "@/middleware/ensure-user/types";
 import { hasOrgPermission } from "@/lib/org-permissions";
 import { requireOrgPermission } from "@/server/auth/org-gate";
-import {
-  autumn,
-  AUTUMN_TRACK_RETRY_OPTIONS,
-  isNoAnswerError,
-} from "@/server/billing/autumn";
+import { autumn, AUTUMN_TRACK_RETRY_OPTIONS } from "@/server/billing/autumn";
+import { isNoAnswerError } from "@/server/billing/autumnOutage";
 import {
   AUTO_RELOAD_FAILURE_METADATA_KEY,
   primesAutoReloadOnEnable,
@@ -17,6 +14,7 @@ import { sendLoopsEvent } from "@/server/email/loops-client";
 import { sha256Hex } from "@/server/lib/audit/ids";
 import { AppError } from "@/server/lib/errors";
 import { captureServerEvent } from "@/server/lib/posthog";
+import { runAfterResponse } from "@/server/lib/background";
 import { getOptionalEnvValue } from "@/server/lib/runtime-env";
 import {
   AUTO_RELOAD_CARD_FAILURE_REASONS,
@@ -235,12 +233,14 @@ function captureSaved(
   caller: BillingCaller,
   properties: Record<string, unknown>,
 ) {
-  return captureServerEvent({
-    distinctId: caller.userId,
-    event: "billing:auto_reload_saved",
-    organizationId: caller.organizationId,
-    properties,
-  });
+  return runAfterResponse(
+    captureServerEvent({
+      distinctId: caller.userId,
+      event: "billing:auto_reload_saved",
+      organizationId: caller.organizationId,
+      properties,
+    }),
+  );
 }
 
 // Autumn reports every reload it buys or fails to buy. Only what is read is

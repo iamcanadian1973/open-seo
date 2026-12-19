@@ -67,6 +67,7 @@ beforeAll(async () => {
       organization_id TEXT PRIMARY KEY REFERENCES organization(id) ON DELETE CASCADE,
       first_mcp_authorized_at TEXT,
       first_mcp_tool_call_at TEXT,
+      trustpilot_invited_at TEXT,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE gsc_connections (
@@ -77,6 +78,11 @@ beforeAll(async () => {
       connected_by_user_id TEXT NOT NULL
     );
     CREATE TABLE ga4_connections (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      organization_id TEXT NOT NULL REFERENCES organization(id) ON DELETE CASCADE
+    );
+    CREATE TABLE analytics_key_connections (
       id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL,
       organization_id TEXT NOT NULL REFERENCES organization(id) ON DELETE CASCADE

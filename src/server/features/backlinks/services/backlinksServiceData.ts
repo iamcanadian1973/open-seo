@@ -1,7 +1,6 @@
 import { getDomain } from "tldts";
 import { z } from "zod";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
-import type { CreditFeature } from "@/shared/billing-credit-features";
 import {
   createDataforseoClient,
   normalizeBacklinksTarget,
@@ -84,7 +83,6 @@ export async function profileBacklinksOverview(
   cacheKey: string,
   input: BacklinksLookupInput,
   billingCustomer: BillingCustomerContext,
-  creditFeature?: CreditFeature,
 ): Promise<{ overview: BacklinksOverviewResult }> {
   const cached = backlinksOverviewCacheSchema.safeParse(
     await cache.get(cacheKey),
@@ -107,7 +105,6 @@ export async function profileBacklinksOverview(
       dataforseo,
       normalizedTarget,
       now,
-      creditFeature,
     );
     await cacheValue(
       cache,
@@ -124,7 +121,6 @@ export async function profileBacklinksOverview(
     dataforseo.backlinks.summary({
       target: normalizedTarget.apiTarget,
       includeSubdomains: normalizedTarget.includeSubdomains,
-      creditFeature,
     }),
     // history/live only accepts a hostname and has no include_subdomains field,
     // so trends are unavailable for a page and subdomain-inclusive otherwise.
@@ -134,7 +130,6 @@ export async function profileBacklinksOverview(
           .history({
             target: normalizedTarget.apiTarget,
             ...dateRange,
-            creditFeature,
           })
           .catch((error: unknown) => {
             // History fails for some subdomains (health.oregonstate.edu) whose
@@ -372,12 +367,28 @@ function buildOverviewResult(args: {
         args.summary.lost_reffering_domains ??
         null,
     },
-    trends: historyRows.map((item) => ({
-      date: item.date,
-      backlinks: item.backlinks,
-      referringDomains: item.referringDomains,
-      rank: item.rank,
-    })),
+    trends: [
+      ...historyRows.map((item) => ({
+        date: item.date,
+        backlinks: item.backlinks,
+        referringDomains: item.referringDomains,
+        rank: item.rank,
+      })),
+      // History has one snapshot per finished month, so the chart would stop
+      // at last month's end. The summary is current; plot it as today's point.
+      // History is always subdomain-inclusive, so a summary that excludes
+      // subdomains would not line up with it.
+      ...(historyRows.length > 0 && args.normalizedTarget.includeSubdomains
+        ? [
+            {
+              date: args.now.toISOString().slice(0, 10),
+              backlinks: args.summary.backlinks ?? null,
+              referringDomains: args.summary.referring_domains ?? null,
+              rank: args.summary.rank ?? null,
+            },
+          ]
+        : []),
+    ],
     newLostTrends: historyRows.map((item) => ({
       date: item.date,
       newBacklinks: item.newBacklinks,

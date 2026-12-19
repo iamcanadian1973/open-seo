@@ -1,7 +1,19 @@
 import { waitUntil } from "cloudflare:workers";
 import { ActivationRepository } from "@/server/features/activation/repositories/ActivationRepository";
 import { markOnboardingMilestone } from "@/server/email/onboarding-drip";
+import { sha256Hex } from "@/server/lib/audit/ids";
 import { captureServerEvent } from "@/server/lib/posthog";
+import { isHostedServerAuthMode } from "@/server/lib/runtime-env";
+import { inviteToReviewIfDue } from "@/server/trustpilot/invitations";
+
+export async function getConsentPromptExperiment(userId: string) {
+  if (!(await isHostedServerAuthMode())) return null;
+  if (!(await ActivationRepository.isNewAgentSignup(userId))) return null;
+
+  // Split eligible users evenly and keep the same assignment across visits.
+  const hash = await sha256Hex(`consent-prompt:${userId}`);
+  return { showPrompt: Number.parseInt(hash.slice(0, 2), 16) < 128 };
+}
 
 // Orgs whose activation milestones are already recorded (or in flight) in
 // this isolate. Only *first* timestamps matter, so after one successful write
@@ -35,6 +47,8 @@ export async function recordExternalMcpToolCall(caller: {
   userEmail: string;
   organizationId: string;
 }): Promise<void> {
+  // Hosted only, and off the DB once the organization is invited.
+  await inviteToReviewIfDue(caller.organizationId);
   if (recordedToolCallOrgs.has(caller.organizationId)) return;
   recordedToolCallOrgs.add(caller.organizationId);
   let first: boolean;

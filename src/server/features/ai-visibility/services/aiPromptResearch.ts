@@ -1,5 +1,5 @@
 import { waitUntil } from "cloudflare:workers";
-import { generateText, Output } from "ai";
+import { generateText, type LanguageModel, Output } from "ai";
 import { sortBy } from "remeda";
 import { z } from "zod";
 import {
@@ -10,33 +10,31 @@ import { type BillingCustomerContext } from "@/server/billing/subscription";
 import { assertPaidAiSearchPlan } from "@/server/features/ai-search/services/access";
 import { ProjectContextRepository } from "@/server/features/project-context/repositories/ProjectContextRepository";
 import { ProjectRepository } from "@/server/features/projects/repositories/ProjectRepository";
-import { requireOpenRouterCostUsd } from "@/server/lib/chatAgent";
+import { AppError } from "@/server/lib/errors";
+import { createDataforseoClient } from "@/server/lib/dataforseo";
+import { CHATGPT_MARKET } from "@/server/lib/dataforseo/shared";
 import {
-  CHATGPT_LANGUAGE_CODE,
-  CHATGPT_LOCATION_CODE,
-  createDataforseoClient,
-} from "@/server/lib/dataforseo";
-import {
-  buildChatAgentModel,
-  requireOpenRouterAccess,
-  type OpenRouterAccess,
+  getResearchModel,
+  requireOpenRouterCostUsd,
 } from "@/server/lib/openrouter";
 import { buildCacheKey, getCached, setCached } from "@/server/lib/r2-cache";
-import { getOptionalEnvValue } from "@/server/lib/runtime-env";
 import { normalizeAiSuggestion } from "@/shared/ai-prompt-suggestions";
 import {
   AI_DEFAULT_TOPIC,
   type AiPromptResearchResult,
   type AiResearchedPrompt,
 } from "@/shared/ai-visibility";
-import type { ResearchAiPromptsInput } from "@/types/schemas/aiPromptResearch";
+import {
+  MAX_AI_RESEARCH_KEYWORDS,
+  type ResearchAiPromptsInput,
+  type UpdateAiResearchKeywordsInput,
+} from "@/types/schemas/aiPromptResearch";
 import { aiPromptIsBranded, ownedAiDomain } from "./aiVisibilityMatching";
 import { AiVisibilityRepository as repo } from "../repositories/AiVisibilityRepository";
 import { getTracker } from "./aiVisibilityState";
 
 /** The provider refreshes prompt data monthly; one paid call per day is enough. */
 const RESEARCH_TTL_SECONDS = 24 * 60 * 60;
-const RESEARCH_LIMIT = 100;
 // Enough of the answer to show which meaning of the keyword it is about.
 const RELEVANCE_ANSWER_CHARS = 300;
 
@@ -65,20 +63,52 @@ const relevanceOutputSchema = z.object({
   relevant: z.array(z.number().int()),
 });
 
-/** Website setup keywords first, then tracker topics the user added. */
+/**
+ * Saved keywords first, then tracker topics the user added. Tracked topics
+ * are always listed, so they are named for callers that edit the saved ones.
+ */
 export async function listAiResearchKeywords(input: {
   projectId: string;
-}): Promise<{ keywords: string[] }> {
+}): Promise<{ keywords: string[]; trackedTopics: string[] }> {
   const [state, researchKeywords] = await Promise.all([
     getTracker({ projectId: input.projectId }),
     repo.listResearchKeywords(input.projectId),
   ]);
-  const keywords = [
-    ...researchKeywords,
+  const trackedTopics = state.topics
     // The default topic is a catch-all, not a keyword.
-    ...state.topics.filter((topic) => topic !== AI_DEFAULT_TOPIC),
-  ].map(normalizeAiSuggestion);
-  return { keywords: [...new Set(keywords)] };
+    .filter((topic) => topic !== AI_DEFAULT_TOPIC)
+    .map(normalizeAiSuggestion);
+  const keywords = [
+    ...researchKeywords.map(normalizeAiSuggestion),
+    ...trackedTopics,
+  ];
+  return {
+    keywords: [...new Set(keywords)],
+    trackedTopics: [...new Set(trackedTopics)],
+  };
+}
+
+/** Edits the saved keywords. The app and the MCP both edit through here. */
+export async function updateAiResearchKeywords(
+  input: UpdateAiResearchKeywordsInput,
+) {
+  if (input.add.length || input.remove.length) {
+    // An added keyword moves to the top, so its saved copy goes too.
+    const changed = new Set(
+      [...input.remove, ...input.add].map(normalizeAiSuggestion),
+    );
+    const kept = (await repo.listResearchKeywords(input.projectId)).filter(
+      (keyword) => !changed.has(normalizeAiSuggestion(keyword)),
+    );
+    const keywords = [...input.add, ...kept];
+    if (keywords.length > MAX_AI_RESEARCH_KEYWORDS)
+      throw new AppError(
+        "VALIDATION_ERROR",
+        `Prompt Research keeps up to ${MAX_AI_RESEARCH_KEYWORDS} keywords. Remove some before adding more.`,
+      );
+    await repo.replaceResearchKeywords(input.projectId, keywords);
+  }
+  return listAiResearchKeywords({ projectId: input.projectId });
 }
 
 export async function researchAiPrompts(
@@ -94,23 +124,14 @@ export async function researchAiPrompts(
     customer,
     "You need usage credits to research prompts.",
     async () => {
-      const openRouter = await requireOpenRouterAccess();
-      // DataForSEO has ChatGPT prompt data only in US English.
-      const found = await loadPrompts(
-        {
-          topic: keyword,
-          platform: "chat_gpt",
-          locationCode: CHATGPT_LOCATION_CODE,
-          languageCode: CHATGPT_LANGUAGE_CODE,
-        },
-        customer,
-      );
+      const model = await getResearchModel("low");
+      const found = await loadPrompts(keyword, customer);
       const matched = await relevantQuestions(
         {
           projectId: input.projectId,
           keyword,
           prompts: found.prompts,
-          openRouter,
+          model,
         },
         customer,
       );
@@ -148,17 +169,13 @@ export async function researchAiPrompts(
 }
 
 async function loadPrompts(
-  request: {
-    topic: string;
-    platform: "chat_gpt";
-    locationCode: number;
-    languageCode: string;
-  },
+  keyword: string,
   customer: BillingCustomerContext,
 ): Promise<CachedResearch> {
   const cacheKey = await buildCacheKey("ai-visibility:prompt-research", {
     organizationId: customer.organizationId,
-    ...request,
+    topic: keyword,
+    ...CHATGPT_MARKET,
   });
   const cached = cachedResearchSchema.safeParse(await getCached(cacheKey));
   if (cached.success) return cached.data;
@@ -167,17 +184,8 @@ async function loadPrompts(
   // Answers often use the category words when the question doesn't. Short
   // keywords match as a phrase; longer ones rarely appear verbatim.
   const data = await client.aiSearch.mentionsSearch({
-    target: {
-      keyword: request.topic,
-      search_scope: ["question", "answer"],
-      match_type:
-        words(request.topic).length <= 3 ? "partial_match" : "word_match",
-    },
-    platform: request.platform,
-    locationCode: request.locationCode,
-    languageCode: request.languageCode,
-    limit: RESEARCH_LIMIT,
-    orderBy: ["ai_search_volume,desc"],
+    keyword,
+    matchType: words(keyword).length <= 3 ? "partial_match" : "word_match",
   });
   const prompts = data.flatMap((item): CachedPrompt[] =>
     item.question?.trim()
@@ -221,7 +229,7 @@ async function relevantQuestions(
     projectId: string;
     keyword: string;
     prompts: CachedPrompt[];
-    openRouter: OpenRouterAccess;
+    model: LanguageModel;
   },
   customer: BillingCustomerContext,
 ): Promise<Set<string>> {
@@ -255,11 +263,7 @@ async function relevantQuestions(
   if (cached.success) return new Set(cached.data);
 
   const result = await generateText({
-    model: buildChatAgentModel(
-      input.openRouter,
-      await getOptionalEnvValue("OPENROUTER_MODEL"),
-      "low",
-    ),
+    model: input.model,
     output: Output.object({ schema: relevanceOutputSchema }),
     maxOutputTokens: 4000,
     abortSignal: AbortSignal.timeout(60_000),

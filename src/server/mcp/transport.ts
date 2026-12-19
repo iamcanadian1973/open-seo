@@ -9,11 +9,17 @@ import {
 } from "@modelcontextprotocol/server";
 import { getHostedBaseUrl } from "@/lib/auth";
 import { MCP_SCOPE } from "@/lib/oauth-resource";
-import { resolveCloudflareAccessContext } from "@/middleware/ensure-user/cloudflareAccess";
+import {
+  resolveCloudflareAccessContext,
+  verifyCloudflareAgentAccess,
+} from "@/middleware/ensure-user/cloudflareAccess";
+import { SHARED_WORKSPACE_ORGANIZATION_ID } from "@/server/auth/delegated-organization";
 import { resolveLocalNoAuthContext } from "@/middleware/ensure-user/delegated";
 import {
   createWorkersOAuthMcpProps,
   hostedWorkersOAuthMcpPropsSchema,
+  isRetiredGrant,
+  MCP_AGENT_ROUTE,
   MCP_AUTH_CONTEXT_PROP,
   MCP_ROUTE,
   type McpProps,
@@ -22,7 +28,6 @@ import { getPublicOrigin } from "@/server/mcp/public-origin";
 import { createOpenSeoMcpServer } from "@/server/mcp/server";
 import { supportsMcpApps } from "@/server/mcp/ui-capabilities";
 import { AuthRepository } from "@/server/auth/repositories/AuthRepository";
-import { GuestAccountRepository } from "@/server/auth/repositories/GuestAccountRepository";
 import { describeError } from "@/server/lib/errors";
 
 // Mirrors the agents SDK's DEFAULT_CORS_OPTIONS so legacy responses carry the
@@ -81,8 +86,7 @@ function validateLegacyRequest(
 
 async function handleLegacyJsonRequest(
   request: Request,
-  props: McpProps,
-  supportsApps: boolean,
+  createServer: () => ReturnType<typeof createOpenSeoMcpServer>,
 ) {
   if (request.method !== "POST") {
     return withMcpCors(
@@ -105,7 +109,7 @@ async function handleLegacyJsonRequest(
   // before the request completes. JSON mode silently drops server-to-client
   // requests (sampling/elicitation) and would hang the buffered response —
   // no OpenSEO tool issues them.
-  const server = createOpenSeoMcpServer(props, supportsApps);
+  const server = createServer();
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
@@ -132,27 +136,29 @@ function createRequestHandler(
   props: McpProps,
   supportsApps: boolean,
   allowedOriginHostnames?: string[],
+  route = MCP_ROUTE,
 ) {
-  const modernHandler = createMcpHandler(
-    () => createOpenSeoMcpServer(props, supportsApps),
-    {
-      route: MCP_ROUTE,
-      allowedOriginHostnames,
-      legacy: "reject",
-      // MCP serving is strictly stateless: no notification is ever published,
-      // so refuse subscriptions/listen outright (in-band -32603 before the
-      // ack). The SSE streams it would otherwise hold open pin isolates for
-      // hours and turn every isolate death into a burst of exceededMemory
-      // request outcomes (EVE-95).
-      maxSubscriptions: 0,
-    },
-  );
+  const createServer = () =>
+    route === MCP_AGENT_ROUTE
+      ? createOpenSeoMcpServer(props, false, "agent")
+      : createOpenSeoMcpServer(props, supportsApps);
+  const modernHandler = createMcpHandler(createServer, {
+    route,
+    allowedOriginHostnames,
+    legacy: "reject",
+    // MCP serving is strictly stateless: no notification is ever published,
+    // so refuse subscriptions/listen outright (in-band -32603 before the
+    // ack). The SSE streams it would otherwise hold open pin isolates for
+    // hours and turn every isolate death into a burst of exceededMemory
+    // request outcomes (EVE-95).
+    maxSubscriptions: 0,
+  });
 
   return async (request: Request, env: unknown, ctx: ExecutionContext) => {
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: MCP_CORS_HEADERS });
     }
-    if (new URL(request.url).pathname !== MCP_ROUTE) {
+    if (new URL(request.url).pathname !== route) {
       return withMcpCors(new Response("Not Found", { status: 404 }));
     }
     if (!(await isLegacyRequest(request))) {
@@ -160,31 +166,7 @@ function createRequestHandler(
     }
 
     const rejection = validateLegacyRequest(request, allowedOriginHostnames);
-    return rejection ?? handleLegacyJsonRequest(request, props, supportsApps);
-  };
-}
-
-// A guest's token keeps naming the guest after someone signs up or signs in
-// in the browser that connected it (claimGuestFromCookie). The guest user is
-// deleted then and its organization is the claiming account's, so the token
-// acts as that account and the agent keeps working without a reconnect.
-async function actAsClaimingUser<
-  Context extends {
-    userId: string;
-    userEmail: string;
-    guestClaimToken?: string;
-  },
->(authContext: Context): Promise<Context> {
-  if (!authContext.guestClaimToken) return authContext;
-  const claimer = await GuestAccountRepository.findClaimingUser(
-    authContext.userId,
-  );
-  if (!claimer) return authContext;
-  return {
-    ...authContext,
-    userId: claimer.userId,
-    userEmail: claimer.email,
-    guestClaimToken: undefined,
+    return rejection ?? handleLegacyJsonRequest(request, createServer);
   };
 }
 
@@ -219,18 +201,21 @@ export async function handleAuthenticatedOpenSeoMcpRequest(
   // is gone the credential is dead, with no fallback to another org. The 401
   // pushes compliant clients back through OAuth, and the new grant binds to
   // whichever org is active at that consent.
-  const authContext = await actAsClaimingUser(
-    result.data[MCP_AUTH_CONTEXT_PROP],
-  );
+  const authContext = result.data[MCP_AUTH_CONTEXT_PROP];
+  // A former guest grant can never act as its claimant.
   // The uncaught exception log shows drizzle's "Failed query" message only;
   // the database error that caused it lives on error.cause.
-  const membership = await AuthRepository.getMembership(
-    authContext.userId,
-    authContext.organizationId,
-  ).catch((error: unknown) => {
-    console.error(`mcp.auth membership lookup failed: ${describeError(error)}`);
-    throw error;
-  });
+  const membership = isRetiredGrant(props)
+    ? null
+    : await AuthRepository.getMembership(
+        authContext.userId,
+        authContext.organizationId,
+      ).catch((error: unknown) => {
+        console.error(
+          `mcp.auth membership lookup failed: ${describeError(error)}`,
+        );
+        throw error;
+      });
   if (!membership) {
     return new Response("Organization access revoked", {
       status: 401,
@@ -285,4 +270,30 @@ export async function handleSelfHostedOpenSeoMcpRequest(
     env,
     ctx,
   );
+}
+
+export async function handleOpenSeoAgentMcpRequest(
+  request: Request,
+  env: unknown,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  if (!(await verifyCloudflareAgentAccess(request.headers))) {
+    return new Response("Agent access denied", { status: 401 });
+  }
+
+  const props = createWorkersOAuthMcpProps({
+    userId: "openseo-readonly-agent",
+    userEmail: "openseo-readonly-agent@example.invalid",
+    organizationId: SHARED_WORKSPACE_ORGANIZATION_ID,
+    role: "member",
+    baseUrl: getPublicOrigin(request),
+    userAgent: request.headers.get("user-agent") ?? undefined,
+  });
+
+  return createRequestHandler(
+    props,
+    false,
+    undefined,
+    MCP_AGENT_ROUTE,
+  )(request, env, ctx);
 }

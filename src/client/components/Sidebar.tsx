@@ -1,19 +1,20 @@
-import { Link, useLocation, useMatchRoute } from "@tanstack/react-router";
+import { Link, useMatchRoute } from "@tanstack/react-router";
 import type { LinkOptions } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useState, type ComponentType } from "react";
 import { toast } from "sonner";
 import { cn } from "cn";
+import { Wordmark } from "@/client/components/Wordmark";
 import {
-  ArrowLeftRight,
-  Check,
-  ChevronLeft,
-  CircleHelp,
-  CreditCard,
-  LogOut,
-  Settings,
-  User,
-} from "lucide-react";
+  ArrowsLeftRightIcon,
+  CheckIcon,
+  CaretLeftIcon,
+  QuestionIcon,
+  CreditCardIcon,
+  SignOutIcon,
+  GearSixIcon,
+  UserIcon,
+} from "@phosphor-icons/react";
 import { organizationContextQueryOptions } from "@/client/features/team/organizationQueries";
 import { switchOrganization } from "@/serverFunctions/organization";
 import { clearLastProjectId } from "@/client/lib/active-project";
@@ -22,10 +23,6 @@ import {
   getProjectNavGroups,
 } from "@/client/navigation/items";
 import { ProjectSwitcher } from "@/client/features/projects/ProjectSwitcher";
-import {
-  SamChatListSkeleton,
-  SamSidebarPanel,
-} from "@/client/features/sam/SamSidebarPanel";
 import { ThemePreferenceRadio } from "@/client/components/ThemePreferenceMenuItems";
 import { getStandardErrorMessage } from "@/client/lib/error-messages";
 import { signOutAndRedirect, useSession } from "@/lib/auth-client";
@@ -46,7 +43,6 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
-  SidebarMenuSkeleton,
   useSidebar,
 } from "@/client/components/ui/sidebar";
 import {
@@ -138,24 +134,20 @@ export function Sidebar({
     projectId !== null || navPlaceholder
       ? getProjectNavGroups(projectId ?? "")
       : [connectNavGroup];
-  const { pathname } = useLocation();
   const { setOpenMobile } = useSidebar();
-  // SAM is hidden from navigation: the chat route is only reachable by URL,
-  // and while it is open its chat list takes the nav's place.
-  const onSamRoute = pathname.includes("/sam");
 
   return (
     <UiSidebar variant="inset" collapsible="offcanvas" className="md:!p-0">
       <SidebarHeader
-        className={cn("gap-0 px-3 pb-1", everyApp ? "pt-2" : "pt-3")}
+        className={cn("gap-0 px-2 pb-1", everyApp ? "pt-2" : "pt-3")}
       >
         {everyApp ? <EveryAppLink /> : null}
         <Link
           to="/"
           onClick={() => setOpenMobile(false)}
-          className="px-1 pb-2 text-base font-semibold text-sidebar-foreground"
+          className="o-brand o-brand-sm px-2 pb-3 pt-0.5"
         >
-          OpenSEO
+          <Wordmark />
         </Link>
         <ProjectSwitcher
           activeProjectId={projectId}
@@ -165,47 +157,34 @@ export function Sidebar({
       </SidebarHeader>
 
       <SidebarContent>
-        {onSamRoute && projectId ? (
-          ready ? (
-            <SamSidebarPanel
-              projectId={projectId}
-              onNavigate={() => setOpenMobile(false)}
-            />
-          ) : (
-            <div className="px-2 py-1">
-              <SamChatListSkeleton />
-            </div>
-          )
-        ) : (
-          <nav
-            aria-label="Main navigation"
-            aria-busy={navPlaceholder || undefined}
-          >
-            {navGroups.map((group) => (
-              <SidebarGroup key={group.label} className="py-1">
-                <SidebarGroupLabel className="h-7 uppercase tracking-wider">
-                  {group.label}
-                </SidebarGroupLabel>
-                <SidebarGroupContent>
-                  <SidebarMenu>
-                    {group.items.map((item) => {
-                      const { icon, label, ...linkProps } = item;
-                      return (
-                        <SidebarNavLink
-                          key={linkProps.to}
-                          icon={icon}
-                          label={label}
-                          linkProps={linkProps}
-                          placeholder={navPlaceholder}
-                        />
-                      );
-                    })}
-                  </SidebarMenu>
-                </SidebarGroupContent>
-              </SidebarGroup>
-            ))}
-          </nav>
-        )}
+        <nav
+          aria-label="Main navigation"
+          aria-busy={navPlaceholder || undefined}
+        >
+          {navGroups.map((group) => (
+            <SidebarGroup key={group.label} className="py-1">
+              <SidebarGroupLabel className="h-7 uppercase tracking-wider">
+                {group.label}
+              </SidebarGroupLabel>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {group.items.map((item) => {
+                    const { icon, label, ...linkProps } = item;
+                    return (
+                      <SidebarNavLink
+                        key={linkProps.to}
+                        icon={icon}
+                        label={label}
+                        linkProps={linkProps}
+                        placeholder={navPlaceholder}
+                      />
+                    );
+                  })}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          ))}
+        </nav>
       </SidebarContent>
       <AccountFooter ready={ready} />
     </UiSidebar>
@@ -234,7 +213,7 @@ function EveryAppLink() {
         accountQuery.isPending && "invisible",
       )}
     >
-      <ChevronLeft className="size-4" aria-hidden />
+      <CaretLeftIcon className="size-4" aria-hidden />
       <span>Every App</span>
     </a>
   );
@@ -279,13 +258,13 @@ function AccountFooter({ ready }: { ready: boolean }) {
     <UiSidebarFooter className="gap-0 border-t border-sidebar-border pb-safe">
       <SidebarMenu>
         <SidebarNavLink
-          icon={CircleHelp}
+          icon={QuestionIcon}
           label="Help & Community"
           linkProps={{ to: "/support" }}
         />
         {everyApp ? (
           <SidebarNavLink
-            icon={Settings}
+            icon={GearSixIcon}
             label="Settings"
             linkProps={{ to: "/settings" }}
           />
@@ -300,7 +279,7 @@ function AccountFooter({ ready }: { ready: boolean }) {
                   />
                 }
               >
-                <User className="size-4" />
+                <UserIcon className="size-4" />
                 <span className="truncate" data-ph-mask>
                   {email}
                 </span>
@@ -310,7 +289,7 @@ function AccountFooter({ ready }: { ready: boolean }) {
                   <>
                     <DropdownMenuGroup>
                       <DropdownMenuLabel className="flex items-center gap-1.5">
-                        <ArrowLeftRight className="size-3" />
+                        <ArrowsLeftRightIcon className="size-3" />
                         Organization
                       </DropdownMenuLabel>
                       {organizations.map((organization) => (
@@ -328,7 +307,7 @@ function AccountFooter({ ready }: { ready: boolean }) {
                           </span>
                           {organization.organizationId ===
                           activeOrganizationId ? (
-                            <Check className="ml-auto size-4" />
+                            <CheckIcon className="ml-auto size-4" />
                           ) : null}
                         </DropdownMenuItem>
                       ))}
@@ -341,7 +320,7 @@ function AccountFooter({ ready }: { ready: boolean }) {
                     <Link to="/settings" onClick={() => setOpenMobile(false)} />
                   }
                 >
-                  <Settings className="size-4" />
+                  <GearSixIcon className="size-4" />
                   Settings
                 </DropdownMenuItem>
                 {isHostedClientAuthMode() ? (
@@ -353,7 +332,7 @@ function AccountFooter({ ready }: { ready: boolean }) {
                       />
                     }
                   >
-                    <CreditCard className="size-4" />
+                    <CreditCardIcon className="size-4" />
                     Billing
                   </DropdownMenuItem>
                 ) : null}
@@ -368,7 +347,7 @@ function AccountFooter({ ready }: { ready: boolean }) {
                   variant="destructive"
                   onClick={() => signOutAndRedirect()}
                 >
-                  <LogOut className="size-4" />
+                  <SignOutIcon className="size-4" />
                   Sign out
                 </DropdownMenuItem>
               </DropdownMenuContent>
@@ -376,14 +355,17 @@ function AccountFooter({ ready }: { ready: boolean }) {
           </SidebarMenuItem>
         ) : ready ? (
           <SidebarNavLink
-            icon={Settings}
+            icon={GearSixIcon}
             label="Settings"
             linkProps={{ to: "/settings" }}
           />
         ) : (
           // The account row's slot while the session loads.
           <SidebarMenuItem>
-            <SidebarMenuSkeleton showIcon />
+            <div className="flex h-8 items-center gap-2 px-2" aria-hidden>
+              <span className="o-ghost" style={{ width: 16, height: 16 }} />
+              <span className="o-ghost" style={{ width: "60%", height: 10 }} />
+            </div>
           </SidebarMenuItem>
         )}
       </SidebarMenu>

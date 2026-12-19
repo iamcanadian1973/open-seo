@@ -1,16 +1,20 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
+import {
+  hasTrustpilotReviews,
+  TrustpilotRating,
+  TrustpilotReviews,
+} from "@/components/trustpilot";
 import { MetaEvent, trackMetaEvent } from "@/lib/meta-pixel";
 import { buildPageSeo } from "@/lib/seo";
 
 export const Route = createFileRoute("/_marketing/pricing")({
   head: () =>
     buildPageSeo({
-      title: "Pricing",
+      title: "OpenSEO Pricing: Plans from $10 a Month",
       description:
-        "Plans from $10/mo, each with usage included every month. Pro and Agency include 20% more usage than you pay for. Estimate what your month would cost.",
+        "Plans from $10/mo, each with usage included every month. Pro and Max include 20% more usage than you pay for. Estimate what your month would cost.",
       path: "/pricing",
-      titleSuffix: "OpenSEO",
     }),
   component: Pricing,
 });
@@ -37,17 +41,18 @@ const RANK_CHECK_LABELS: Record<number, string> = {
   7: "Daily",
 };
 
-// Priced like the app's "up to" estimate: a check reads each keyword up to 6
-// times, weekly is 4 checks a month and daily is 30 (MAX_READS_PER_CHECK and
+// Priced like the app's "up to" estimate: a check reads each keyword up to
+// twice, weekly is 4 checks a month and daily is 30 (MAX_READS_PER_CHECK and
 // scheduledChecksPerMonth in src/shared/rank-tracking.ts).
-const RANK_MAX_READS_PER_CHECK = 6;
+const RANK_MAX_READS_PER_CHECK = 2;
 const RANK_CHECKS_PER_MONTH: Record<number, number> = { 0: 0, 1: 4, 7: 30 };
 
 // Raw DataForSEO per-call cost in USD (NOT including OpenSEO's markup).
 const RAW_COST_USD = {
   // Rank checks use the queued API. The app defaults to one device and the top
-  // 40 results: $0.0006 for page one + $0.00045 per extra page, per read.
-  rankCheck: 0.0006 + (DEFAULT_RANK_DEPTH / 10 - 1) * 0.00045,
+  // 40 results: $0.0006 for page one + $0.00045 per extra page, per read, plus
+  // $0.0006 for resolve_poisoned_results.
+  rankCheck: 0.0006 + (DEFAULT_RANK_DEPTH / 10 - 1) * 0.00045 + 0.0006,
   // Labs live costs $0.012/task + $0.00012/row (measured Sep 2026). Auto mode
   // blends two half-limit calls (suggestions + ideas), so the default
   // 150-result search is 2 x (0.012 + 75 x 0.00012) = $0.042; 300 results is
@@ -85,11 +90,11 @@ const CREDITS_PER_UNIT = {
 } as const;
 
 /* ------------------------------------------------------------------ *
- * Plans — the cards at the top of the page. Pro and Agency include 20%
+ * Plans — the cards at the top of the page. Pro and Max include 20%
  * more usage than their price.
  * ------------------------------------------------------------------ */
 /** The plan's ?plan= value on the app's subscribe page. */
-type CheckoutPlan = "base" | "pro" | "agency";
+type CheckoutPlan = "base" | "pro" | "max";
 
 type Plan = {
   name: string;
@@ -110,15 +115,19 @@ const SIGN_UP_URL = "https://app.openseo.so/sign-up";
 
 /**
  * Sign-up that goes straight to this plan on the app's subscribe page. Base
- * monthly is the free trial, so it stays a plain sign-up.
+ * monthly is the free trial: a new account starts free, and only a visitor
+ * who already has an account goes on to its checkout (?plan=base).
  */
 function signUpHref(plan: CheckoutPlan, yearly: boolean) {
-  if (plan === "base" && !yearly) return SIGN_UP_URL;
   const url = new URL(SIGN_UP_URL);
-  url.searchParams.set(
-    "redirect",
-    `/subscribe?upgrade=true&plan=${plan}${yearly ? "&billing=yearly" : ""}`,
-  );
+  if (plan === "base" && !yearly) {
+    url.searchParams.set("plan", "base");
+  } else {
+    url.searchParams.set(
+      "redirect",
+      `/subscribe?upgrade=true&plan=${plan}${yearly ? "&billing=yearly" : ""}`,
+    );
+  }
   return url.href;
 }
 
@@ -138,6 +147,7 @@ const PLANS: Plan[] = [
       "AI visibility, prompt research, and tracking",
       "Works inside Claude, Cursor, and ChatGPT",
       "Free Google Search Console data",
+      "Unlimited projects, and no per-seat fee for teammates",
       PAY_AS_YOU_GO,
     ],
     featured: true,
@@ -157,12 +167,12 @@ const PLANS: Plan[] = [
     ],
   },
   {
-    name: "Agency",
-    id: "agency",
+    name: "Max",
+    id: "max",
     priceUsd: 100,
     annualPriceUsd: 1000,
     includedUsageUsd: 120,
-    audience: "For agencies with many clients.",
+    audience: "For teams running SEO at scale.",
     features: [
       "Everything in Pro",
       "20% more usage than you pay for",
@@ -332,6 +342,15 @@ function Pricing() {
           <PlanCard key={plan.name} plan={plan} yearly={yearly} />
         ))}
       </section>
+
+      {hasTrustpilotReviews ? (
+        <section aria-label="Reviews" className="mt-12 text-center">
+          <TrustpilotRating />
+          <div className="mt-5">
+            <TrustpilotReviews layout="grid" limit={3} />
+          </div>
+        </section>
+      ) : null}
 
       {/* 3. How usage works */}
       <section className="mx-auto mt-16 max-w-4xl">
@@ -505,7 +524,9 @@ function Pricing() {
                       </span>
                     </dt>
                     <dd className="shrink-0 text-sm font-medium tabular-nums text-neutral-950">
-                      {line.key === "rank" && line.credits > 0 ? "Up to " : null}
+                      {line.key === "rank" && line.credits > 0
+                        ? "Up to "
+                        : null}
                       {usd(line.credits * CREDIT_USD)}
                     </dd>
                   </div>
@@ -543,7 +564,8 @@ function Pricing() {
             </dt>
             <dd className="mt-1.5 text-sm leading-6 text-[var(--color-brand-muted)]">
               Yes. The free trial includes $0.50 of credits so you can test
-              OpenSEO before subscribing.
+              OpenSEO before subscribing. You don&apos;t need a credit card to
+              start.
             </dd>
           </div>
           <div className="py-4 first:pt-0 last:pb-0">

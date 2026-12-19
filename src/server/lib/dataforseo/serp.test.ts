@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/server/lib/runtime-env", () => ({
   // AUTH_MODE unset: the deployment holds the DataForSEO key.
@@ -15,6 +15,10 @@ import {
   postLocalSerpTasks,
   postRankCheckTasks,
 } from "@/server/lib/dataforseo/serp";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 function parseDataforseoRequestBody(init: RequestInit | undefined): unknown {
   const body = init?.body;
@@ -62,6 +66,23 @@ describe("live SERP", () => {
 });
 
 describe("rank check task queue", () => {
+  it("does not replay a billed rank task submission after a 503", async () => {
+    const request = vi.fn<typeof fetch>(
+      async () => new Response("upstream error", { status: 503 }),
+    );
+    vi.stubGlobal("fetch", request);
+
+    await expect(
+      postRankCheckTasks({
+        tasks: [{ keyword: "alpha", keywordId: "kw-1", device: "desktop" }],
+        locationCode: 2840,
+        languageCode: "en",
+        depth: 20,
+      }),
+    ).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    expect(request).toHaveBeenCalledOnce();
+  });
+
   it("posts queued tasks, maps ids by tag, and sums cost over all entries", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       Response.json({
@@ -110,11 +131,13 @@ describe("rank check task queue", () => {
       ),
     ).toEqual(["https://api.dataforseo.com/v3/serp/google/organic/task_post"]);
 
-    // DataForSEO leaves most results wrapped in google.com/goto on tasks that
-    // set stop_crawl_on_match, so no posted task may ask for it.
+    // DataForSEO rejects tasks carrying stop_crawl_on_match or its related
+    // parameters from November 23, 2026.
     expect(
       JSON.stringify(parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1])),
-    ).not.toContain("stop_crawl_on_match");
+    ).not.toMatch(
+      /stop_crawl_on_match|target_search_mode|find_targets_in|ignore_targets_in/,
+    );
     expect(result.data).toEqual([
       {
         keyword: "alpha",
