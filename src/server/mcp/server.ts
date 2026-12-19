@@ -24,6 +24,15 @@ import {
   type ToolSchema,
 } from "@/server/mcp/catalog";
 
+import { getProjectGoogleConnectionStatusTool } from "@/server/mcp/tools/project-google-connection-status";
+
+const agentToolAllowlist = new Set([
+  "list_projects",
+  "get_project_google_connection_status",
+  "get_google_analytics_page_performance",
+  "get_search_console_performance",
+]);
+
 const widgetToolName = z.enum(MCP_WIDGET_TOOLS);
 
 type ToolSchemas = {
@@ -76,6 +85,7 @@ function registerOpenSeoTool<
   tool: OpenSeoToolDefinition<Input, Output>,
   authProps: McpProps,
   supportsApps: boolean,
+  recordUsage: boolean,
 ) {
   const widgetSource = widgetToolName.safeParse(tool.name);
   const schemas = toolSchemas(tool, !supportsApps && widgetSource.success);
@@ -83,6 +93,7 @@ function registerOpenSeoTool<
     tool.name,
     schemas.outputZod,
     tool.handler,
+    recordUsage,
   );
   // oxlint-disable-next-line openseo/no-raw-registration -- the SDK entry point for the instrumented handler above
   server.registerTool(
@@ -91,11 +102,9 @@ function registerOpenSeoTool<
       ...tool.config,
       // Wrapped per request, outside the isolate-wide cache: a rejection is
       // reported against this request's caller.
-      inputSchema: instrumentMcpToolInput(
-        tool.name,
-        schemas.inputSchema,
-        authProps,
-      ),
+      inputSchema: recordUsage
+        ? instrumentMcpToolInput(tool.name, schemas.inputSchema, authProps)
+        : schemas.inputSchema,
       outputSchema: schemas.outputSchema,
     },
     async (args, context) => {
@@ -119,14 +128,17 @@ function registerOpenSeoTool<
 export function createOpenSeoMcpServer(
   authProps: McpProps,
   supportsApps = false,
+  access: "interactive" | "agent" = "interactive",
 ) {
+  const agentOnly = access === "agent";
   const server = new McpServer(
     {
       name: "OpenSEO MCP",
       title: "OpenSEO",
       version: "0.0.12",
-      description:
-        "SEO research tools for AI agents: keyword research and metrics, SERP and local SERP results, domain and backlink analysis, rank tracking, and Google Search Console performance.",
+      description: agentOnly
+        ? "Read-only Google Analytics and Search Console reporting for OpenSEO projects."
+        : "SEO research tools for AI agents: keyword research and metrics, SERP and local SERP results, domain and backlink analysis, rank tracking, and Google Search Console performance.",
       websiteUrl: "https://openseo.so",
       icons: [
         {
@@ -148,22 +160,33 @@ export function createOpenSeoMcpServer(
       // ChatGPT's directory review keeps serving the last approved
       // instructions until a change passes, and this is the approved text.
       // Edit it only alongside a planned review.
-      instructions:
-        "OpenSEO research tools use credits. Proceed with normal focused research, but ask the user for confirmation before planned batches over 2,000 credits. OpenSEO cannot purchase credits or charge cards. Explain unsupported purchase requests without promoting subscriptions, upgrades or credit purchases, or directing users to checkout.",
+      instructions: agentOnly
+        ? "Read the project’s Google connection status before requesting Analytics or Search Console data."
+        : "OpenSEO research tools use credits. Proceed with normal focused research, but ask the user for confirmation before planned batches over 2,000 credits. OpenSEO cannot purchase credits or charge cards. Explain unsupported purchase requests without promoting subscriptions, upgrades or credit purchases, or directing users to checkout.",
     },
   );
 
   const register = <Input extends ToolSchema, Output extends ToolSchema>(
     tool: OpenSeoToolDefinition<Input, Output>,
-  ) => registerOpenSeoTool(server, tool, authProps, supportsApps);
+  ) => {
+    if (agentOnly && !agentToolAllowlist.has(tool.name)) return;
+    registerOpenSeoTool(
+      server,
+      tool,
+      authProps,
+      supportsApps && !agentOnly,
+      !agentOnly,
+    );
+  };
 
-  if (supportsApps) {
+  if (!agentOnly && supportsApps) {
     registerWidgetResource(server);
     register(showSerpResultsTool);
     register(showSearchConsolePerformanceTool);
   }
 
   registerOpenSeoTools(register);
+  if (agentOnly) register(getProjectGoogleConnectionStatusTool);
 
   return server;
 }
