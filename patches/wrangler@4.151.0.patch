@@ -1,0 +1,107 @@
+diff --git a/wrangler-dist/cli.js b/wrangler-dist/cli.js
+--- a/wrangler-dist/cli.js
++++ b/wrangler-dist/cli.js
+@@ -17,6 +17,7 @@
+ var esbuild = require('esbuild');
+ var miniflare = require('miniflare');
+ var async_hooks = require('async_hooks');
++const openSeoTransportContext = new async_hooks.AsyncLocalStorage();
+ var Stream = require('stream');
+ var http = require('http');
+ var https = require('https');
+@@ -62299,21 +62300,23 @@
+   headers.set("User-Agent", userAgent);
+   maybeAddTraceHeader(headers);
+   const queryString = queryParams ? `?${queryParams.toString()}` : "";
+-  logger7.debug(
+-    `-- START CF API REQUEST: ${method} ${getCloudflareApiBaseUrl(complianceConfig)}${resource}`
+-  );
+-  logger7.debugWithSanitization?.("QUERY STRING:", queryString);
+-  logHeaders(headers, logger7);
+-  logger7.debugWithSanitization?.("INIT:", JSON.stringify({ ...init4 }, null, 2));
+-  if (init4.body instanceof import_undici.FormData) {
+-    logger7.debugWithSanitization?.(
+-      "BODY:",
+-      await new import_undici.Response(init4.body).text(),
+-      null,
+-      2
++  if (!openSeoTransportContext.getStore()) {
++    logger7.debug(
++      `-- START CF API REQUEST: ${method} ${getCloudflareApiBaseUrl(complianceConfig)}${resource}`
+     );
+-  }
+-  logger7.debug("-- END CF API REQUEST");
++    logger7.debugWithSanitization?.("QUERY STRING:", queryString);
++    logHeaders(headers, logger7);
++    logger7.debugWithSanitization?.("INIT:", JSON.stringify({ ...init4 }, null, 2));
++    if (init4.body instanceof import_undici.FormData) {
++      logger7.debugWithSanitization?.(
++        "BODY:",
++        await new import_undici.Response(init4.body).text(),
++        null,
++        2
++      );
++    }
++    logger7.debug("-- END CF API REQUEST");
++  }
+   return await (0, import_undici.fetch)(
+     `${getCloudflareApiBaseUrl(complianceConfig)}${resource}${queryString}`,
+     {
+@@ -62326,6 +62329,9 @@
+ }
+ async function fetchInternalBase(complianceConfig, resource, init4 = {}, userAgent, logger7, queryParams, abortSignal, credentials) {
+   const method = init4.method ?? "GET";
++  const guard = openSeoTransportContext.getStore();
++  // Choose the response projector before making the request.
++  const project = guard?.(method, resource, init4.body);
+   const response = await performApiFetchBase(
+     complianceConfig,
+     resource,
+@@ -62337,6 +62343,12 @@
+     credentials
+   );
+   const jsonText = await response.text();
++  if (project) {
++    return {
++      response: { success: true, result: project(response.status, jsonText) },
++      status: response.status
++    };
++  }
+   logger7.debug(
+     "-- START CF API RESPONSE:",
+     response.statusText,
+@@ -167612,10 +167624,13 @@
+     MAX_UPLOAD_GATEWAY_ERRORS = 5;
+     MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+     MAX_DIFF_LINES = 100;
+-    syncAssets = /* @__PURE__ */ __name(async (complianceConfig, accountId, assetDirectory, scriptName, dispatchNamespace) => {
++    syncAssets = /* @__PURE__ */ __name(async (complianceConfig, accountId, assetDirectory, scriptName, dispatchNamespace, expectedManifest) => {
+       assert38__default.default(accountId, "Missing accountId");
+       logger.info("\u{1F300} Building list of assets...");
+       const manifest = await buildAssetManifest(assetDirectory);
++      if (expectedManifest && !util.isDeepStrictEqual(manifest, expectedManifest)) {
++        throw new Error("OpenSEO asset manifest changed after preflight.");
++      }
+       const url4 = dispatchNamespace ? `/accounts/${accountId}/workers/dispatch/namespaces/${dispatchNamespace}/scripts/${scriptName}/assets-upload-session` : `/accounts/${accountId}/workers/scripts/${scriptName}/assets-upload-session`;
+       logger.info("\u{1F300} Starting asset upload...");
+       const initializeAssetsResponse = await fetchResult(complianceConfig, url4, {
+@@ -377940,3 +377955,19 @@
+ exports.unstable_resolveNamedTunnel = resolveNamedTunnel2;
+ exports.unstable_splitSqlQuery = splitSqlQuery;
+ exports.unstable_startWorker = startWorker;
++// Private bridge for the fork's owner-run, single-account self-host update.
++// Normal Wrangler commands never enter this context.
++exports.openSeoAssetManifest = buildAssetManifest;
++exports.openSeoAssetUpload = (config, accountId, directory, worker, manifest, guard) =>
++  openSeoTransportContext.run(guard, () => syncAssets(config, accountId, directory, worker, undefined, manifest));
++exports.openSeoRequest = (config, resource, options, query, guard) =>
++  openSeoTransportContext.run(guard, () => fetchResult2(config, resource, options, query));
++exports.openSeoModules = findAdditionalModules;
++exports.openSeoUploadForm = createWorkerUploadForm;
++exports.openSeoSerializeForm = async (form) => {
++  const response = new import_undici9.Response(form);
++  return {
++    body: Buffer.from(await response.arrayBuffer()),
++    contentType: response.headers.get("content-type")
++  };
++};

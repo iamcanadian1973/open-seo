@@ -116,6 +116,7 @@ overrides:
 # `region`; 0.28.2's response schema requires it, so alchemy fails a deploy
 # that actually succeeded. Fixed upstream in 1.0.0-rc; drop on upgrade.
 patchedDependencies:
+  "wrangler@4.151.0": patches/wrangler@4.151.0.patch
   "@distilled.cloud/cloudflare@0.28.2": patches/@distilled.cloud__cloudflare@0.28.2.patch
   # Two independent fixes in one file (pnpm allows one patch per version):
   # - Workers/WorkerProvider.js: the custom-domain zone lookup read only the
