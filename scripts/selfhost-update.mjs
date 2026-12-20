@@ -105,6 +105,7 @@ function secretList(entries) {
 
 class MissingSecretNames extends Error {}
 class UnknownPlainSetting extends Error {}
+class CloudflareAccessDenied extends Error {}
 
 export function checkSecretNames(expected, entries) {
   const names = new Set(secretList(entries).map(({ name }) => name));
@@ -181,7 +182,11 @@ export function cloudflareResponse(
       return project(response.result);
     } catch (error) {
       if (error instanceof UnknownPlainSetting) throw error;
-      throw new Error("Cloudflare " + stage + " response was rejected.");
+      const message = "Cloudflare " + stage + " response was rejected.";
+      if (status === 401 || status === 403) {
+        throw new CloudflareAccessDenied(message);
+      }
+      throw new Error(message);
     }
   };
 }
@@ -266,6 +271,9 @@ async function main() {
   delete process.env.CLOUDFLARE_API_BASE_URL;
 
   let stage = "read the reviewed plan";
+  const describe = (description) => {
+    stage = description;
+  };
   const printScheduleRecovery = () => {
     const args = [
       process.execPath,
@@ -284,17 +292,15 @@ async function main() {
   let schedulesMayBePaused = false;
   try {
     if (command === "capture") {
-      stage = "capture the current Worker names and targets";
+      stage = "load the release capture tools";
       const { captureRelease } = await import("./selfhost-capture.mjs");
-      await captureRelease(planFile);
+      await captureRelease(planFile, { describe });
       return;
     }
     const { makeCloud, parsePlan, readRecovery, writeRecovery } =
       await import("./selfhost-update-cloud.mjs");
     const plan = parsePlan(JSON.parse(await readFile(planFile, "utf8")));
-    const cloud = makeCloud(plan, (description) => {
-      stage = description;
-    });
+    const cloud = makeCloud(plan, describe);
     if (command === "preflight") {
       await cloud.prepare();
       console.log(
@@ -368,10 +374,15 @@ async function main() {
       "Both Workers passed verification and both scheduled jobs are back. Finish the app sign-in check before reopening.",
     );
   } catch (error) {
+    if (command === "capture" && error instanceof CloudflareAccessDenied) {
+      stage += " (Cloudflare denied access)";
+    }
     console.error(
       "OpenSEO stopped while attempting to " +
         stage +
-        ". Keep the app paused and tell the release manager.",
+        (command === "capture"
+          ? ". Tell the release manager before retrying."
+          : ". Keep the app paused and tell the release manager."),
     );
     if (
       error instanceof MissingSecretNames ||

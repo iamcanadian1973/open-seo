@@ -121,11 +121,12 @@ function projectVersion(version, expectedId) {
 
 export async function captureRelease(
   file,
-  { vendor = require("wrangler") } = {},
+  { vendor = require("wrangler"), describe = () => {} } = {},
 ) {
   let config = {};
-  const get = (resource, query, project) =>
-    vendor.openSeoRequest(
+  const get = (stage, resource, query, project) => {
+    describe(stage);
+    return vendor.openSeoRequest(
       config,
       resource,
       { method: "GET" },
@@ -139,8 +140,11 @@ export async function captureRelease(
         );
       },
     );
+  };
 
-  const zones = await get("/zones", { name: zoneName });
+  const zones = await get("find the OpenSEO Cloudflare zone", "/zones", {
+    name: zoneName,
+  });
   insist(
     Array.isArray(zones) && zones.length === 1 && zones[0].name === zoneName,
   );
@@ -156,10 +160,11 @@ export async function captureRelease(
   );
   config = { account_id: accountId };
   const account = "/accounts/" + accountId;
-  const apps = await get(account + "/access/apps", {
-    domain: selfhostDomain,
-    exact: "true",
-  });
+  const apps = await get(
+    "find the OpenSEO Cloudflare Access app",
+    account + "/access/apps",
+    { domain: selfhostDomain, exact: "true" },
+  );
   insist(
     Array.isArray(apps) &&
       apps.length === 1 &&
@@ -168,13 +173,17 @@ export async function captureRelease(
   );
   const access = apps[0].id;
   insist(safeField(access, uuid));
-  const { auth_domain: team } = await get(account + "/access/organizations");
+  const { auth_domain: team } = await get(
+    "read the Cloudflare Access organization",
+    account + "/access/organizations",
+  );
   insist(safeField(team, /^[a-z0-9-]{1,63}\.cloudflareaccess\.com$/i));
 
   const original = {};
   const source = {};
   for (const [role, worker] of Object.entries(selfhostWorkers)) {
     const { deployments } = await get(
+      "identify the active " + role + " Worker version",
       account + "/workers/scripts/" + worker + "/deployments",
     );
     const traffic = deployments[0]?.versions;
@@ -183,12 +192,14 @@ export async function captureRelease(
     insist(safeField(id, uuid));
     original[role] = id;
     source[role] = await get(
+      "check the " + role + " Worker binding metadata",
       account + "/workers/workers/" + worker + "/versions/" + id,
       undefined,
       (version) => projectVersion(version, id),
     );
   }
 
+  describe("compare database and Worker targets");
   const database = source.app.database;
   insist(source.audit.database === database);
   const cloud = makeCloud(
@@ -200,7 +211,7 @@ export async function captureRelease(
       team,
       targets: { database, access },
     },
-    () => {},
+    describe,
     { vendor },
   );
   const observed = await cloud.metadata();
@@ -216,6 +227,7 @@ export async function captureRelease(
   checkRelease(plan, observed, original, original);
   for (const route of [...plan.targets.appRoutes, ...plan.targets.auditRoutes])
     insist(safeField(route, /^[a-z0-9.*/_:-]{1,150}$/i));
+  describe("save the local release record");
   await writeFile(file, JSON.stringify(record, null, 2) + "\n", {
     mode: 0o600,
     flag: "wx",

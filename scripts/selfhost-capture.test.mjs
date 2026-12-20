@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { captureRelease } from "./selfhost-capture.mjs";
 import { parsePlan } from "./selfhost-update-cloud.mjs";
 
@@ -207,4 +209,56 @@ test("unsafe retained fields and version drift prevent publishing a record", asy
   );
   await assert.rejects(readFile(path), { code: "ENOENT" });
   assert.equal(log.mock.callCount(), 0);
+});
+
+test("HQ 6091: capture reports an Access denial without printing the provider body", async (t) => {
+  const path = await temporaryRecord(t);
+  const cli = fileURLToPath(new URL("./selfhost-update.mjs", import.meta.url));
+  const preload = `
+    import { createRequire } from "node:module";
+    const require = createRequire(process.argv[1]);
+    require.cache[require.resolve("wrangler")] = {
+      exports: {
+        openSeoRequest(_config, resource, { method, body }, _query, guard) {
+          const project = guard(method, resource, body);
+          if (resource === "/zones") {
+            return project(200, ${JSON.stringify(
+              JSON.stringify({
+                success: true,
+                result: [
+                  {
+                    id: zoneId,
+                    name: host.split(".").slice(1).join("."),
+                    account: { id: accountId },
+                  },
+                ],
+              }),
+            )});
+          }
+          if (resource.endsWith("/access/apps")) {
+            return project(403, ${JSON.stringify(tokenMarker)});
+          }
+          throw new Error("Unexpected request in capture test.");
+        },
+      },
+    };
+  `;
+  const { status, stdout, stderr } = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "data:text/javascript," + encodeURIComponent(preload),
+      cli,
+      "capture",
+      path,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(status, 1);
+  assert.equal(stdout, "");
+  assert.equal(
+    stderr,
+    "OpenSEO stopped while attempting to find the OpenSEO Cloudflare Access app (Cloudflare denied access). Tell the release manager before retrying.\n",
+  );
+  await assert.rejects(readFile(path), { code: "ENOENT" });
 });
