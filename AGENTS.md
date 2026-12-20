@@ -1,5 +1,7 @@
 # Agent guidance
 
+Read first: `docs/business-summary.md`, what this copy of OpenSEO is, who uses it and how it pays its way.
+
 ## Engineering principles
 
 - Prefer simple, readable, flat code with minimal indirection.
