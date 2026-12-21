@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { isDeepStrictEqual } from "node:util";
 import {
   isSelfhostAccessApp,
   makeCloud,
@@ -177,6 +178,15 @@ export async function captureRelease(
   );
   insist(safeField(team, /^[a-z0-9-]{1,63}\.cloudflareaccess\.com$/i));
 
+  const readVersion = (stage, role, id) => {
+    insist(safeField(id, uuid));
+    return get(
+      stage,
+      account + "/workers/workers/" + selfhostWorkers[role] + "/versions/" + id,
+      undefined,
+      (version) => projectVersion(version, id),
+    );
+  };
   const original = {};
   const source = {};
   for (const [role, worker] of Object.entries(selfhostWorkers)) {
@@ -187,13 +197,11 @@ export async function captureRelease(
     const traffic = deployments[0]?.versions;
     insist(traffic?.length === 1 && traffic[0].percentage === 100);
     const id = traffic[0].version_id;
-    insist(safeField(id, uuid));
     original[role] = id;
-    source[role] = await get(
+    source[role] = await readVersion(
       "check the " + role + " Worker binding metadata",
-      account + "/workers/workers/" + worker + "/versions/" + id,
-      undefined,
-      (version) => projectVersion(version, id),
+      role,
+      id,
     );
   }
 
@@ -213,16 +221,40 @@ export async function captureRelease(
     { vendor },
   );
   const observed = await cloud.metadata();
+  // An upload inherits its bindings from the newest saved version, live or not.
+  // A failed update can leave one that never went live, so it must hold every
+  // live binding with the same target.
+  const newest = {};
+  for (const [role, live] of Object.entries(source)) {
+    newest[role] = observed.versions[role][0];
+    if (newest[role] === original[role]) continue;
+    const unused = await readVersion(
+      "compare the unused " + role + " Worker version with the live one",
+      role,
+      newest[role],
+    );
+    insist(
+      Object.entries(live.bindings).every(
+        ([name, type]) =>
+          unused.bindings[name] === type &&
+          isDeepStrictEqual(
+            unused.bindingTargets[name],
+            live.bindingTargets[name],
+          ),
+      ),
+    );
+  }
   const record = {
     accountId,
     zoneId,
     original,
+    newest,
     source,
     team,
     targets: observed.targets,
   };
   const plan = parsePlan(record);
-  checkRelease(plan, observed, original, original);
+  checkRelease(plan, observed, original, newest);
   for (const route of [...plan.targets.appRoutes, ...plan.targets.auditRoutes])
     insist(safeField(route, /^[a-z0-9.*/_:-]{1,150}$/i));
   describe("save the local release record");

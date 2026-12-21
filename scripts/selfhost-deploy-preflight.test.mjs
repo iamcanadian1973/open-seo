@@ -77,6 +77,34 @@ test("preflight failure produces zero mutations", async () => {
   assert.deepEqual(writes, []);
 });
 
+test("HQ 6091: an update can follow a saved version that never went live", async () => {
+  const newest = { ...original, audit: "audit-unused" };
+  const state = {
+    targets: plan.targets,
+    active: { ...original },
+    versions: { app: [original.app], audit: [newest.audit, original.audit] },
+  };
+  const cloud = {
+    metadata: async () => structuredClone(state),
+    prepare: async () => {},
+    saveRecovery: async () => {},
+    stageAssets: async () => {},
+    freeze: async () => ({ app: {}, audit: {} }),
+    upload: async (role) => {
+      state.versions[role].unshift(role + "-after");
+      return role + "-after";
+    },
+    recordStaged: async () => {},
+    migrate: async () => {},
+    activate: async (role, id) => {
+      state.active[role] = id;
+    },
+  };
+  await assert.rejects(runUpdate(plan, cloud), /release metadata/);
+  await runUpdate({ ...plan, newest }, cloud);
+  assert.deepEqual(state.active, { app: "app-after", audit: "audit-after" });
+});
+
 test("the executable preflight reports an unreadable plan without loading credentials", () => {
   const result = spawnSync(
     process.execPath,
@@ -189,8 +217,12 @@ function cronFixture() {
           };
         }
       } else if (resource.endsWith("/versions")) {
+        // Two earlier failed updates left versions that never went live.
+        const ids = [recovery.staged[role], "unused-2", "unused-1"];
         result = {
-          items: [{ id: recovery.staged[role] }, { id: original[role] }],
+          items: [...ids, original[role]]
+            .slice(0, Number(query.get("per_page")))
+            .map((id) => ({ id })),
         };
       } else if (resource.endsWith("/subdomain")) {
         result = { enabled: false, previews_enabled: false };

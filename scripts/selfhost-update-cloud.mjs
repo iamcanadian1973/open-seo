@@ -128,7 +128,7 @@ export function receiptPlainSettings(plan) {
     DATABASE_PROVIDER: "d1",
     BETTER_AUTH_URL: "https://" + host,
     AUDIT_BROWSER_RENDERING: "true",
-    TEAM_DOMAIN: plan.team,
+    TEAM_DOMAIN: "https://" + plan.team,
     POLICY_AUD: plan.targets.audience,
     AGENT_POLICY_AUD: optionalText(/^[a-f0-9]{64}$/i),
     AGENT_CLIENT_ID: optionalText(/^[a-f0-9]{32}\.access$/i),
@@ -156,6 +156,9 @@ const baseline = z.strictObject({
   accountId: cfId,
   zoneId: cfId,
   original: pair(z.uuid()),
+  // Newest saved versions, live or not. Records from before this field have
+  // none: there the newest version was the live one.
+  newest: pair(z.uuid()).optional(),
   targets: target,
   source: pair(
     z.strictObject({
@@ -410,7 +413,9 @@ export function makeCloud(
         prefix + "/versions",
         "GET",
         undefined,
-        new URLSearchParams({ page: "1", per_page: "3" }),
+        // Each failed update can leave one unused version above the original,
+        // and rollback must still find the original.
+        new URLSearchParams({ page: "1", per_page: "10" }),
       );
       const domains = await request(
         "domain metadata",
