@@ -69,6 +69,19 @@ const savedCrons = z
   .refine((items) => isDeepStrictEqual([...items].sort(), appCrons));
 // Cloudflare allows 15 minutes for propagation and 15 minutes per invocation.
 const scheduleDrainMs = 30 * 60_000;
+// Alchemy made the live list of applied migrations and gave its date no
+// default, so Wrangler's name-only inserts fail. This is Wrangler's own layout;
+// rebuilding a list that already has it changes nothing.
+const wranglerMigrationsList = `
+CREATE TABLE d1_migrations_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT UNIQUE,
+  applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+INSERT INTO d1_migrations_new (id, name, applied_at)
+  SELECT CAST(id AS INTEGER), name, applied_at FROM d1_migrations;
+DROP TABLE d1_migrations;
+ALTER TABLE d1_migrations_new RENAME TO d1_migrations;`;
 const workflows = {
   app: [
     "rank-check-workflow-selfhost",
@@ -574,10 +587,18 @@ export function makeCloud(
     return receipt.id;
   }
 
+  // Runs after the recovery bookmark is saved, so rollback undoes all of it.
   async function migrate() {
-    describe("apply SQL to the reviewed D1 database");
     await checkWorkflows();
     await getD1();
+    describe("convert the D1 migrations list to Wrangler's layout");
+    await request(
+      "D1 migrations list",
+      d1 + "/query",
+      "POST",
+      json({ sql: wranglerMigrationsList }),
+    );
+    describe("apply SQL to the reviewed D1 database");
     const directory = await mkdtemp(path.join(tmpdir(), "openseo-d1-"));
     const config = path.join(directory, "wrangler.json");
     try {
@@ -694,9 +715,9 @@ export function makeCloud(
     describe("check for background OpenSEO workflow writes");
     for (const role of roles) {
       requireMatch((await readSchedules(role)).length === 0);
+      const weekly = layouts.app.WEEKLY_REPORT_WORKFLOW.name;
       const workflowNames = [...plan.source[role].workflows];
-      if (role === "app" && includeWeekly)
-        workflowNames.push(layouts.app.WEEKLY_REPORT_WORKFLOW.name);
+      if (role === "app" && includeWeekly) workflowNames.push(weekly);
       for (const workflow of workflowNames) {
         for (const status of [
           "queued",
@@ -707,7 +728,7 @@ export function makeCloud(
           "rollingBack",
         ]) {
           const instances = await request(
-            "workflow metadata",
+            workflow === weekly ? "new workflow metadata" : "workflow metadata",
             account + "/workflows/" + workflow + "/instances",
             "GET",
             undefined,
