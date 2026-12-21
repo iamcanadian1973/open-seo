@@ -169,6 +169,14 @@ export function cloudflareResponse(
   return (status, text) => {
     try {
       if (status === 204 && !text && stage === "assets") return {};
+      // 10200 is "workflow not found". The update adds this workflow's binding
+      // but never creates the workflow, so a missing one has nothing running.
+      if (
+        status === 404 &&
+        stage === "new workflow metadata" &&
+        JSON.parse(text).errors?.[0]?.code === 10200
+      )
+        return [];
       if (status < 200 || status >= 300) throw new Error("Failed request.");
       const response = JSON.parse(text);
       if (

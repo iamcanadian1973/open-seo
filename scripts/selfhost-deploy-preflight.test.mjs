@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
+import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { makeCloud } from "./selfhost-update-cloud.mjs";
 import {
@@ -177,6 +179,9 @@ function cronFixture() {
     crons: [...crons].reverse(),
     active: { ...original },
     hasAppSecret: true,
+    // Live Cloudflare has no weekly report workflow yet.
+    missingWorkflow: "weekly-report-workflow-selfhost",
+    query: () => assert.fail("unexpected SQL"),
   };
   const actions = [];
   const vendor = {
@@ -228,6 +233,17 @@ function cronFixture() {
         result = { enabled: false, previews_enabled: false };
       } else if (resource.endsWith("/workers/domains")) {
         result = [{ service: "open-seo-selfhost", hostname: appHost }];
+      } else if (resource.includes("/" + state.missingWorkflow + "/")) {
+        const errors = [{ code: 10200, message: "workflow.not_found" }];
+        return guard(method, resource)(
+          404,
+          JSON.stringify({
+            success: false,
+            errors,
+            messages: [],
+            result: null,
+          }),
+        );
       } else if (
         resource.endsWith("/workers/routes") ||
         resource.endsWith("/instances")
@@ -238,6 +254,8 @@ function cronFixture() {
           role === "app" && !state.hasAppSecret
             ? []
             : plan.names[role].map((name) => ({ name, type: "secret_text" }));
+      } else if (resource.endsWith("/d1/database/database/query")) {
+        result = state.query(JSON.parse(body).sql);
       } else if (resource.endsWith("/d1/database/database")) {
         result = {
           uuid: plan.targets.database,
@@ -314,6 +332,99 @@ test("rollback pauses the schedules again and restores them only after the origi
     "restore app",
     ["update schedules", crons.map((cron) => ({ cron }))],
   ]);
+});
+
+test("HQ 6091: rollback stops if a workflow of the original release is missing", async () => {
+  const { actions, cloud, recovery, state } = cronFixture();
+  state.active = { ...recovery.staged };
+  state.missingWorkflow = "app-flow";
+  await assert.rejects(cloud.rollback(recovery), /workflow metadata/);
+  assert.ok(!actions.includes("restore database"));
+});
+
+// The live database: the first 69 migrations, listed in Alchemy's layout.
+function liveDatabase() {
+  const folder = new URL("../drizzle/sqlite/", import.meta.url);
+  const files = readdirSync(folder)
+    .filter((name) => name.endsWith(".sql"))
+    .sort();
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE d1_migrations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+  )`);
+  const add = db.prepare("INSERT INTO d1_migrations VALUES (?, ?, ?)");
+  for (const [index, name] of files.slice(0, 69).entries()) {
+    db.exec(readFileSync(new URL(name, folder), "utf8"));
+    add.run(String(index + 1).padStart(5, "0"), name, "2026-01-02 03:04:05");
+  }
+  // D1 runs each request as one transaction.
+  const query = (sql) => {
+    if (/^\s*SELECT/i.test(sql))
+      return [{ success: true, results: db.prepare(sql).all(), meta: {} }];
+    db.exec("BEGIN");
+    try {
+      db.exec(sql);
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    return [{ success: true, results: [], meta: {} }];
+  };
+  return { db, files, query };
+}
+
+test("HQ 6091: Wrangler applies the pending migrations to the live list's Alchemy layout", async (t) => {
+  const { cloud, state } = cronFixture();
+  const { db, files, query } = liveDatabase();
+  const list = () =>
+    db
+      .prepare("SELECT id, name, applied_at FROM d1_migrations ORDER BY id")
+      .all()
+      .map(({ id, name, applied_at }) => [Number(id), name, applied_at]);
+  const before = list();
+  state.crons = [];
+  state.query = query;
+
+  // The real Wrangler talks to this stand-in for Cloudflare's D1 endpoint.
+  const server = createServer(async (request, response) => {
+    const chunks = await request.toArray();
+    let status = 200;
+    let reply;
+    try {
+      assert.match(request.url, /\/d1\/database\/database\/query$/);
+      const { sql } = JSON.parse(Buffer.concat(chunks).toString());
+      reply = { success: true, errors: [], messages: [], result: query(sql) };
+    } catch ({ message }) {
+      status = 400;
+      reply = { success: false, errors: [{ code: 7500, message }] };
+    }
+    response.writeHead(status, { "Content-Type": "application/json" });
+    response.end(JSON.stringify(reply));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const env = { ...process.env };
+  t.after(() => {
+    process.env = env;
+    return new Promise((resolve) => server.close(resolve));
+  });
+  Object.assign(process.env, {
+    CLOUDFLARE_API_BASE_URL: "http://127.0.0.1:" + server.address().port,
+    CLOUDFLARE_API_TOKEN: "synthetic-only",
+    WRANGLER_SEND_METRICS: "false",
+    WRANGLER_WRITE_LOGS: "false",
+  });
+
+  await cloud.migrate();
+  const after = list();
+  assert.deepEqual(after.slice(0, 69), before);
+  assert.deepEqual(
+    after.map(([, name]) => name),
+    files,
+  );
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
 test("schedule recovery can resume before a bookmark and refuses to overwrite schedule drift", async () => {
