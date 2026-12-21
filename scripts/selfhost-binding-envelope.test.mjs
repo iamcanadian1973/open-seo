@@ -173,6 +173,77 @@ test("configured Alchemy plain vars accept safe overrides and reject unknown nam
   }
 });
 
+// Field names and value types match what Cloudflare returns for a saved
+// version of each live Worker. The values are made up.
+test("HQ 6091: the upload reply Cloudflare really sends is accepted for both Workers", () => {
+  const team = "example.cloudflareaccess.com";
+  const database = "33fca003-e923-44a6-95e9-909716b7ed81";
+  const audience = "3".repeat(64);
+  const parse = cloudflareResponse(
+    "upload",
+    receiptPlainSettings({ team, targets: { audience } }),
+  );
+  const db = { name: "DB", type: "d1", id: database, database_id: database };
+  const workflow = {
+    name: "SITE_AUDIT_WORKFLOW",
+    type: "workflow",
+    workflow_name: "site-audit-workflow-selfhost",
+    class_name: "SiteAuditWorkflow",
+  };
+  const audit = [
+    db,
+    { name: "BROWSER", type: "browser", version: 2 },
+    {
+      name: "AUDIT_SCRATCHPAD",
+      type: "durable_object_namespace",
+      namespace_id: "4".repeat(32),
+      class_name: "AuditScratchpad",
+    },
+    workflow,
+    { name: "DATAFORSEO_API_KEY", type: "secret_text" },
+  ];
+  const signIn = {
+    name: "TEAM_DOMAIN",
+    type: "plain_text",
+    text: "https://" + team,
+  };
+  const app = [
+    db,
+    { ...workflow, script_name: "open-seo-selfhost-audit" },
+    {
+      name: "AUDIT_ENGINE",
+      type: "service",
+      service: "open-seo-selfhost-audit",
+      environment: "production",
+    },
+    {
+      name: "MCP_RATE_LIMIT",
+      type: "ratelimit",
+      namespace_id: "1001",
+      simple: { limit: 30, period: 60 },
+    },
+    { name: "ASSETS", type: "assets" },
+    signIn,
+    { name: "POLICY_AUD", type: "json", json: audience },
+  ];
+  for (const bindings of [audit, app]) {
+    assert.deepEqual(
+      parse(200, upload(bindings)).bindings,
+      bindings.map(({ name, type }) => ({ name, type })),
+    );
+  }
+  for (const binding of [
+    { ...db, database_id: marker },
+    { name: "BROWSER", type: "browser", version: marker },
+    { ...signIn, text: "https://other.cloudflareaccess.com" },
+  ]) {
+    assert.throws(
+      () => parse(200, upload([binding])),
+      (error) => error.message === "Cloudflare upload response was rejected.",
+    );
+  }
+});
+
 test("the Wrangler transport rejects an echoed key before CLI diagnostics", async (t) => {
   const server = createServer((request, response) => {
     request.resume();

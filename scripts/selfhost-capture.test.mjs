@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { captureRelease } from "./selfhost-capture.mjs";
@@ -17,6 +17,7 @@ const versions = {
   app: "737ed23b-b9a3-45e5-9e85-9df12bf21c02",
   audit: "46a5b954-ee42-4b31-98ac-1c4ecc88d59a",
 };
+const unusedAudit = "5d0c1f6e-7f0b-4c39-9d57-0f3a4b1c2d3e";
 const host = "seo.digitalfusionstudios.com";
 // Shape of the live Access app: the custom hostname is the second destination.
 const accessApp = {
@@ -83,7 +84,7 @@ const auditBindings = {
   },
 };
 
-function fakeCloud({ unsafe = false, drift = false } = {}) {
+function fakeCloud({ unsafe = false, unusedBindings } = {}) {
   const reads = [];
   const vendor = {
     async openSeoRequest(_cfg, resource, { method, body }, _query, guard) {
@@ -91,7 +92,9 @@ function fakeCloud({ unsafe = false, drift = false } = {}) {
       assert.equal(body, undefined);
       reads.push(resource);
       const role = resource.includes("selfhost-audit") ? "audit" : "app";
-      const version = versions[role];
+      const unused =
+        role === "audit" && resource.endsWith("/versions/" + unusedAudit);
+      const version = unused ? unusedAudit : versions[role];
       let result;
       if (resource === "/zones") {
         result = [
@@ -114,6 +117,7 @@ function fakeCloud({ unsafe = false, drift = false } = {}) {
           ...(unsafe && role === "audit"
             ? { R2: { type: "r2_bucket", bucket_name: tokenMarker } }
             : {}),
+          ...(unused ? unusedBindings : {}),
         };
         result = {
           id: version,
@@ -124,7 +128,10 @@ function fakeCloud({ unsafe = false, drift = false } = {}) {
           env: { EXTRA: { type: "json", json: jsonMarker } },
         };
       } else if (resource.endsWith("/versions")) {
-        result = { items: [{ id: drift ? versions.audit : version }] };
+        const items = [{ id: version }];
+        if (role === "audit" && unusedBindings)
+          items.unshift({ id: unusedAudit });
+        result = { items };
       } else if (resource.endsWith("/access/apps")) {
         result = [accessApp];
       } else if (resource.endsWith("/access/organizations")) {
@@ -202,15 +209,29 @@ test("capture saves only both version-pinned binding names, types and targets", 
   assert.equal(await readFile(path, "utf8"), saved);
 });
 
-test("unsafe retained fields and version drift prevent publishing a record", async (t) => {
+test("HQ 6091: capture records a saved but unused version with the live settings", async (t) => {
+  const path = await temporaryRecord(t);
+  t.mock.method(console, "log", () => {});
+  await captureRelease(path, fakeCloud({ unusedBindings: {} }));
+  const plan = parsePlan(JSON.parse(await readFile(path, "utf8")));
+  assert.deepEqual(plan.original, versions);
+  assert.deepEqual(plan.newest, { ...versions, audit: unusedAudit });
+});
+
+test("unsafe retained fields and a changed newest version prevent publishing a record", async (t) => {
   const path = await temporaryRecord(t);
   const log = t.mock.method(console, "log", () => {});
   await assert.rejects(captureRelease(path, fakeCloud({ unsafe: true })), {
     message: "Cloudflare Worker version response was rejected.",
   });
   await assert.rejects(
-    captureRelease(path, fakeCloud({ drift: true })),
-    /release metadata differs/,
+    captureRelease(
+      path,
+      fakeCloud({
+        unusedBindings: { R2: { type: "r2_bucket", bucket_name: "elsewhere" } },
+      }),
+    ),
+    /capture metadata was rejected/,
   );
   await assert.rejects(readFile(path), { code: "ENOENT" });
   assert.equal(log.mock.callCount(), 0);
@@ -266,4 +287,67 @@ test("HQ 6091: capture reports an Access denial without printing the provider bo
     "OpenSEO stopped while attempting to find the OpenSEO Cloudflare Access app (Cloudflare denied access). Tell the release manager before retrying.\n",
   );
   await assert.rejects(readFile(path), { code: "ENOENT" });
+});
+
+test("HQ 6091: the printed recovery line signs in by itself and never shows the token", async (t) => {
+  const plan = await temporaryRecord(t);
+  const log = t.mock.method(console, "log", () => {});
+  await captureRelease(plan, fakeCloud());
+  log.mock.restore();
+  const directory = dirname(plan);
+  const recovery = join(directory, "recovery.json");
+  await writeFile(
+    recovery,
+    JSON.stringify({
+      original: versions,
+      database,
+      appCrons: ["*/5 * * * *", "17 3 * * *"],
+    }),
+  );
+  const reader = join(directory, "token reader");
+  const reference = "op://example-vault/example-item/credential";
+  await writeFile(
+    reader,
+    `#!/bin/sh\n[ "$*" = "read ${reference}" ] && echo ${tokenMarker}\n`,
+    { mode: 0o700 },
+  );
+  const preload = `
+    import { createRequire } from "node:module";
+    const require = createRequire(process.argv[1]);
+    require.cache[require.resolve("wrangler")] = {
+      exports: {
+        openSeoRequest() {
+          const signedIn = process.env.CLOUDFLARE_API_TOKEN === ${JSON.stringify(tokenMarker)};
+          console.log(signedIn ? "signed in" : "not signed in");
+          throw new Error("Stop before any request.");
+        },
+      },
+    };
+  `;
+  const env = {
+    PATH: process.env.PATH,
+    NODE_OPTIONS:
+      "--import=data:text/javascript," + encodeURIComponent(preload),
+  };
+  const cli = fileURLToPath(new URL("./selfhost-update.mjs", import.meta.url));
+  const first = spawnSync(
+    process.execPath,
+    [cli, "restore-schedules", plan, recovery],
+    {
+      encoding: "utf8",
+      env: {
+        ...env,
+        CLOUDFLARE_API_TOKEN: tokenMarker,
+        OPENSEO_TOKEN_READER: reader,
+        OPENSEO_TOKEN_REF: reference,
+      },
+    },
+  );
+  assert.equal(first.stdout, "signed in\n");
+  assert.ok(!first.stderr.includes(tokenMarker));
+  const line = first.stderr.trimEnd().split("\n").at(-1);
+  // Paste the line into a shell that has no sign-in of its own.
+  const pasted = spawnSync("sh", ["-c", line], { encoding: "utf8", env });
+  assert.equal(pasted.stdout, "signed in\n");
+  assert.equal(pasted.stderr, first.stderr);
 });

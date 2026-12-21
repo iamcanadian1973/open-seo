@@ -12,6 +12,8 @@ const targetName = /^[a-z][a-z0-9-]{0,62}$/i;
 const resourceId = /^(?:[a-f0-9]{32}|\d{1,12})$/i;
 const bindingFields = {
   id: (value) => uuid.test(value) || resourceId.test(value),
+  database_id: (value) => uuid.test(value),
+  version: (value) => Number.isInteger(value),
   namespace_id: (value) => uuid.test(value) || resourceId.test(value),
   bucket_name: (value) => targetName.test(value),
   class_name: (value) => bindingName.test(value),
@@ -206,7 +208,7 @@ export function checkRelease(plan, observed, active, newest, previous = {}) {
 
 export async function runUpdate(plan, cloud) {
   const active = { ...plan.original };
-  const newest = { ...plan.original };
+  const newest = { ...(plan.newest ?? plan.original) };
   const previous = {};
   const refresh = async () =>
     checkRelease(plan, await cloud.metadata(), active, newest, previous);
@@ -274,6 +276,16 @@ async function main() {
   const describe = (description) => {
     stage = description;
   };
+  const quote = (arg) => "'" + arg.replaceAll("'", "'\\''") + "'";
+  // The recovery line must work in a fresh terminal. It names where the token
+  // is read from, never the token itself.
+  const signInPrefix = () => {
+    const { OPENSEO_TOKEN_READER: reader, OPENSEO_TOKEN_REF: reference } =
+      process.env;
+    if (!reader || !reference?.startsWith("op://")) return "";
+    const [read, from] = [quote(reader), quote(reference)];
+    return `OPENSEO_TOKEN_READER=${read} OPENSEO_TOKEN_REF=${from} CLOUDFLARE_API_TOKEN="$(${read} read ${from})" `;
+  };
   const printScheduleRecovery = () => {
     const args = [
       process.execPath,
@@ -285,9 +297,13 @@ async function main() {
     console.error(
       "If the update stops, ask Tim before running this schedule recovery command:",
     );
-    console.error(
-      args.map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'").join(" "),
-    );
+    const signIn = signInPrefix();
+    if (process.env.CLOUDFLARE_API_TOKEN && !signIn) {
+      console.error(
+        "This line has no Cloudflare sign-in part. Ask Tim to add it first.",
+      );
+    }
+    console.error(signIn + args.map(quote).join(" "));
   };
   let schedulesMayBePaused = false;
   try {
