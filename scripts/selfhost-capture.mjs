@@ -1,6 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import {
+  isSelfhostAccessApp,
   makeCloud,
   parsePlan,
   selfhostDomain,
@@ -166,10 +167,7 @@ export async function captureRelease(
     { domain: selfhostDomain, exact: "true" },
   );
   insist(
-    Array.isArray(apps) &&
-      apps.length === 1 &&
-      apps[0].domain === selfhostDomain &&
-      apps[0].type === "self_hosted",
+    Array.isArray(apps) && apps.length === 1 && isSelfhostAccessApp(apps[0]),
   );
   const access = apps[0].id;
   insist(safeField(access, uuid));

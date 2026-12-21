@@ -217,7 +217,11 @@ function cronFixture() {
           id: plan.targets.access,
           aud: plan.targets.audience,
           type: "self_hosted",
-          domain: appHost,
+          domain: "open-seo-selfhost.example.workers.dev",
+          destinations: [
+            { type: "public", uri: "open-seo-selfhost.example.workers.dev" },
+            { type: "public", uri: appHost },
+          ],
         };
       } else {
         assert.equal(resource, "/accounts/" + plan.accountId);
@@ -232,7 +236,11 @@ function cronFixture() {
   const cloud = makeCloud(plan, () => {}, {
     vendor,
     wait: async (ms) => actions.push(["drain", ms]),
-    fetchGate: async () => Response.redirect("https://" + plan.team),
+    // Live Access answers non-browser requests with 401 (Managed OAuth).
+    fetchGate: async (_url, { headers }) =>
+      headers?.accept === "text/html"
+        ? Response.redirect("https://" + plan.team)
+        : new Response(null, { status: 401 }),
   });
   return { actions, cloud, crons, recovery, state };
 }
