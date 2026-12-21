@@ -18,6 +18,16 @@ const versions = {
   audit: "46a5b954-ee42-4b31-98ac-1c4ecc88d59a",
 };
 const host = "seo.digitalfusionstudios.com";
+// Shape of the live Access app: the custom hostname is the second destination.
+const accessApp = {
+  id: access,
+  type: "self_hosted",
+  domain: "open-seo-selfhost.example.workers.dev",
+  destinations: [
+    { type: "public", uri: "open-seo-selfhost.example.workers.dev" },
+    { type: "public", uri: host },
+  ],
+};
 const plainMarker = "synthetic-plaintext-do-not-emit";
 const jsonMarker = "synthetic-json-do-not-emit";
 const tokenMarker = "ghp_SyntheticNeverKeep123456789";
@@ -116,16 +126,11 @@ function fakeCloud({ unsafe = false, drift = false } = {}) {
       } else if (resource.endsWith("/versions")) {
         result = { items: [{ id: drift ? versions.audit : version }] };
       } else if (resource.endsWith("/access/apps")) {
-        result = [{ id: access, domain: host, type: "self_hosted" }];
+        result = [accessApp];
       } else if (resource.endsWith("/access/organizations")) {
         result = { auth_domain: "example.cloudflareaccess.com" };
       } else if (resource.endsWith("/access/apps/" + access)) {
-        result = {
-          id: access,
-          aud: audience,
-          type: "self_hosted",
-          domain: host,
-        };
+        result = { ...accessApp, aud: audience };
       } else if (resource.endsWith("/d1/database/" + database)) {
         result = {
           uuid: database,

@@ -184,6 +184,19 @@ function requireMatch(condition) {
     throw new Error("The reviewed OpenSEO release record did not match.");
 }
 
+// The deploy keeps the workers.dev hostname as the Access app's `domain` and
+// lists the custom hostname under `destinations` (deploy/alchemy/alchemy.access.ts).
+export function isSelfhostAccessApp(app) {
+  return (
+    app?.type === "self_hosted" &&
+    Array.isArray(app.destinations) &&
+    app.destinations.some(
+      (destination) =>
+        destination?.type === "public" && destination.uri === host,
+    )
+  );
+}
+
 export function parsePlan(input) {
   const plan = baseline.parse(input);
   const result = { ...plan, names: {} };
@@ -377,7 +390,7 @@ export function makeCloud(
       "Access metadata",
       account + "/access/apps/" + plan.targets.access,
     );
-    requireMatch(access.type === "self_hosted" && access.domain === host);
+    requireMatch(isSelfhostAccessApp(access));
     const targets = { database, access: access.id, audience: access.aud };
     const active = {};
     const versions = {};
@@ -429,7 +442,10 @@ export function makeCloud(
 
   async function checkGate() {
     describe("check the OpenSEO Access sign-in redirect");
+    // Access Managed OAuth answers non-browser requests with a 401; a browser
+    // Accept header gets the sign-in redirect this check looks for.
     const response = await fetchGate("https://" + host + "/api/health", {
+      headers: { accept: "text/html" },
       redirect: "manual",
       signal: AbortSignal.timeout(10_000),
     });
