@@ -144,7 +144,9 @@ test("ordinary installs still require a provider credential", () => {
   );
 });
 
-function cronFixture() {
+function cronFixture(
+  appSource = { bindings: { ASSETS: "assets" }, workflows: ["app-flow"] },
+) {
   const crons = ["*/5 * * * *", "17 3 * * *"];
   const appHost = "seo.digitalfusionstudios.com";
   const plan = {
@@ -152,7 +154,7 @@ function cronFixture() {
     zoneId: "synthetic-zone",
     original,
     source: {
-      app: { bindings: { ASSETS: "assets" }, workflows: ["app-flow"] },
+      app: appSource,
       audit: { bindings: {}, workflows: ["audit-flow"] },
     },
     names: { app: ["APP_KEY"], audit: ["AUDIT_KEY"] },
@@ -342,6 +344,24 @@ test("HQ 6091: rollback stops if a workflow of the original release is missing",
   state.missingWorkflow = "app-flow";
   await assert.rejects(cloud.rollback(recovery), /workflow metadata/);
   assert.ok(!actions.includes("restore database"));
+});
+
+test("HQ 6774: a second update can follow the first, which never created the report workflow", async () => {
+  const { cloud, recovery, state } = cronFixture({
+    bindings: {
+      ASSETS: "assets",
+      CSP_REPORT_RATE_LIMIT: "ratelimit",
+      EMBED_RATE_LIMIT: "ratelimit",
+      WEEKLY_REPORT_WORKFLOW: "workflow",
+    },
+    // The second capture reads the workflow name off the live binding.
+    workflows: ["app-flow", "weekly-report-workflow-selfhost"],
+  });
+  state.crons = [];
+  await cloud.bookmark();
+  state.active = { ...recovery.staged };
+  await cloud.rollback(recovery);
+  assert.equal(recovery.restored, true);
 });
 
 // The reply that stopped the live update was not saved. These are the two cases

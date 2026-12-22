@@ -10,6 +10,7 @@ const bindingName = /^[A-Za-z_][A-Za-z_0-9]{0,63}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const targetName = /^[a-z][a-z0-9-]{0,62}$/i;
 const resourceId = /^(?:[a-f0-9]{32}|\d{1,12})$/i;
+export const weeklyReportWorkflow = "weekly-report-workflow-selfhost";
 const bindingFields = {
   id: (value) => uuid.test(value) || resourceId.test(value),
   database_id: (value) => uuid.test(value),
@@ -63,15 +64,19 @@ export function bindingLayout(role, existing) {
       },
       WEEKLY_REPORT_WORKFLOW: {
         type: "workflow",
-        name: "weekly-report-workflow-selfhost",
+        name: weeklyReportWorkflow,
         class_name: "WeeklyReportWorkflow",
       },
     };
-    invariant(
-      Object.keys(additions).every((name) => !Object.hasOwn(layout, name)),
-      "An app addition already exists in the source version.",
-    );
-    Object.assign(layout, additions);
+    // The first update added these. A later one keeps them as they are.
+    for (const [name, addition] of Object.entries(additions)) {
+      if (!Object.hasOwn(existing, name)) layout[name] = addition;
+      else
+        invariant(
+          existing[name] === addition.type,
+          "An app addition has another type in the source version.",
+        );
+    }
   }
   return layout;
 }
