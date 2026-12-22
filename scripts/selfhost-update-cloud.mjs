@@ -640,20 +640,29 @@ export function makeCloud(
     describe("switch the " + role + " Worker version");
     // Wrangler's ordinary versions deploy command downloads full version data.
     // The deployment endpoint accepts an immutable ID and returns metadata.
-    const deployed = await request(
+    // Cloudflare can apply the switch and still send a reply we reject, or none,
+    // so what is live decides, not the reply.
+    const resource = workerPath(role) + "/deployments";
+    let failure;
+    await request(
       "activation",
-      workerPath(role) + "/deployments",
+      resource,
       "POST",
       json({
         strategy: "percentage",
         versions: [{ version_id: id, percentage: 100 }],
       }),
-    );
-    requireMatch(
-      deployed.versions?.length === 1 &&
-        deployed.versions[0].version_id === id &&
-        deployed.versions[0].percentage === 100,
-    );
+    ).catch((error) => {
+      failure = error;
+    });
+    const { deployments } = await request("deployment metadata", resource);
+    const traffic = deployments[0]?.versions;
+    const switched =
+      traffic?.length === 1 &&
+      traffic[0].version_id === id &&
+      traffic[0].percentage === 100;
+    if (!switched && failure) throw failure;
+    requireMatch(switched);
   }
 
   async function readSchedules(role) {

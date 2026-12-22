@@ -212,6 +212,8 @@ function cronFixture() {
           actions.push("restore " + role);
           result = JSON.parse(body);
           state.active[role] = result.versions[0].version_id;
+          if (state.switchReply)
+            return state.switchReply(guard(method, resource));
         } else {
           result = {
             deployments: [
@@ -340,6 +342,37 @@ test("HQ 6091: rollback stops if a workflow of the original release is missing",
   state.missingWorkflow = "app-flow";
   await assert.rejects(cloud.rollback(recovery), /workflow metadata/);
   assert.ok(!actions.includes("restore database"));
+});
+
+// The reply that stopped the live update was not saved. These are the two cases
+// that fit what was seen: the switch applied, but the reply was rejected or lost.
+test("HQ 6091: a Worker switch is judged by what is live, not by its reply", async () => {
+  const { cloud, state } = cronFixture();
+  state.switchReply = (read) =>
+    read(
+      200,
+      JSON.stringify({
+        success: true,
+        errors: [],
+        messages: [{ code: 1, message: "synthetic note" }],
+        result: {},
+      }),
+    );
+  await cloud.activate("audit", "audit-after");
+  state.switchReply = () => {
+    throw new TypeError("fetch failed");
+  };
+  await cloud.activate("app", "app-after");
+
+  // Refused and not applied: the update must still stop.
+  state.switchReply = (read) => {
+    state.active.app = original.app;
+    return read(403, "");
+  };
+  await assert.rejects(
+    cloud.activate("app", "app-after"),
+    /activation response was rejected/,
+  );
 });
 
 // The live database: the first 69 migrations, listed in Alchemy's layout.
