@@ -84,7 +84,7 @@ const auditBindings = {
   },
 };
 
-function fakeCloud({ unsafe = false, unusedBindings } = {}) {
+function fakeCloud({ unsafe = false, unusedBindings, moreApps = [] } = {}) {
   const reads = [];
   const vendor = {
     async openSeoRequest(_cfg, resource, { method, body }, _query, guard) {
@@ -133,7 +133,7 @@ function fakeCloud({ unsafe = false, unusedBindings } = {}) {
           items.unshift({ id: unusedAudit });
         result = { items };
       } else if (resource.endsWith("/access/apps")) {
-        result = [accessApp];
+        result = [accessApp, ...moreApps];
       } else if (resource.endsWith("/access/organizations")) {
         result = { auth_domain: "example.cloudflareaccess.com" };
       } else if (resource.endsWith("/access/apps/" + access)) {
@@ -216,6 +216,19 @@ test("HQ 6091: capture records a saved but unused version with the live settings
   const plan = parsePlan(JSON.parse(await readFile(path, "utf8")));
   assert.deepEqual(plan.original, versions);
   assert.deepEqual(plan.newest, { ...versions, audit: unusedAudit });
+});
+
+test("HQ 6774: capture still finds the sign-in app once the agent door has its own", async (t) => {
+  const path = await temporaryRecord(t);
+  t.mock.method(console, "log", () => {});
+  const agentApp = {
+    id: "7d1c4b2a-1111-4222-8333-944455556666",
+    type: "self_hosted",
+    destinations: [{ type: "public", uri: host + "/mcp/agent" }],
+  };
+  await captureRelease(path, fakeCloud({ moreApps: [agentApp] }));
+  const plan = parsePlan(JSON.parse(await readFile(path, "utf8")));
+  assert.equal(plan.targets.access, access);
 });
 
 test("unsafe retained fields and a changed newest version prevent publishing a record", async (t) => {

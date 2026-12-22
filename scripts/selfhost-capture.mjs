@@ -167,10 +167,11 @@ export async function captureRelease(
     account + "/access/apps",
     { domain: selfhostDomain, exact: "true" },
   );
-  insist(
-    Array.isArray(apps) && apps.length === 1 && isSelfhostAccessApp(apps[0]),
-  );
-  const access = apps[0].id;
+  // The agent door has its own Access app on a path under the same hostname.
+  insist(Array.isArray(apps));
+  const signInApps = apps.filter(isSelfhostAccessApp);
+  insist(signInApps.length === 1);
+  const access = signInApps[0].id;
   insist(safeField(access, uuid));
   const { auth_domain: team } = await get(
     "read the Cloudflare Access organization",
