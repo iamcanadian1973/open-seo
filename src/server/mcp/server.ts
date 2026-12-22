@@ -26,8 +26,13 @@ import {
 
 import { getProjectGoogleConnectionStatusTool } from "@/server/mcp/tools/project-google-connection-status";
 
+// Reads that spend no credits and change no project or tracker data. Check both
+// before adding one: get_local_rank_tracker and the AI visibility reads can
+// close a stuck check, so they stay out.
 const agentToolAllowlist = new Set([
   "list_projects",
+  "get_rank_tracker",
+  "get_rank_history",
   "get_project_google_connection_status",
   "get_google_analytics_page_performance",
   "get_search_console_performance",
@@ -137,7 +142,7 @@ export function createOpenSeoMcpServer(
       title: "OpenSEO",
       version: "0.0.12",
       description: agentOnly
-        ? "Read-only Google Analytics and Search Console reporting for OpenSEO projects."
+        ? "Read-only rank tracking, Google Analytics and Search Console reporting for OpenSEO projects."
         : "SEO research tools for AI agents: keyword research and metrics, SERP and local SERP results, domain and backlink analysis, rank tracking, and Google Search Console performance.",
       websiteUrl: "https://openseo.so",
       icons: [

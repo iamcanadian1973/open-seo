@@ -9,16 +9,40 @@ import {
   handleOpenSeoAgentMcpRequest,
   handleSelfHostedOpenSeoMcpRequest,
 } from "./transport";
-import { z } from "zod";
+import {
+  clientId,
+  projectId,
+  request,
+  rpc,
+} from "./agent-transport-test-support";
+import { registerOpenSeoTools } from "@/server/mcp/catalog";
+import {
+  showSearchConsolePerformanceTool,
+  showSerpResultsTool,
+} from "@/server/mcp/tools/widget-tools";
 import { Ga4TokenError } from "@/server/lib/ga4Errors";
 import { GscApiError } from "@/server/lib/gscErrors";
 
 const issuer = "https://test-team.cloudflareaccess.com";
 const audience = "agent-audience";
 const humanAudience = "human-audience";
-const clientId = "synthetic-service-token.access";
-const projectId = "project-local";
 const foreignProjectId = "another-workspace-project";
+
+const agentTools = [
+  "get_google_analytics_page_performance",
+  "get_project_google_connection_status",
+  "get_rank_history",
+  "get_rank_tracker",
+  "get_search_console_performance",
+  "list_projects",
+];
+
+// Every tool OpenSEO registers anywhere, so a new one is refused here by default.
+const everyTool = [
+  showSerpResultsTool.name,
+  showSearchConsolePerformanceTool.name,
+];
+registerOpenSeoTools((tool) => everyTool.push(tool.name));
 
 const settings = vi.hoisted(() => ({
   TEAM_DOMAIN: "",
@@ -156,71 +180,6 @@ async function signedToken({
   return jwt.sign(keys.privateKey);
 }
 
-function request({
-  token,
-  modern = false,
-  name,
-  id = projectId,
-  path = "/mcp/agent",
-}: {
-  token?: string;
-  modern?: boolean;
-  name?: string;
-  id?: string;
-  path?: string;
-} = {}) {
-  return new Request(`https://open-seo.test${path}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      ...(token ? { "Cf-Access-Jwt-Assertion": token } : {}),
-      "CF-Access-Client-Id": clientId,
-      ...(modern
-        ? {
-            "Mcp-Method": name ? "tools/call" : "tools/list",
-            ...(name ? { "Mcp-Name": name } : {}),
-            "MCP-Protocol-Version": "2026-07-28",
-          }
-        : {}),
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: name ? "tools/call" : "tools/list",
-      params: {
-        ...(name ? { name, arguments: { projectId: id } } : {}),
-        ...(modern
-          ? {
-              _meta: {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
-              },
-            }
-          : {}),
-      },
-    }),
-  });
-}
-
-const rpcResponse = z.object({
-  result: z
-    .object({
-      tools: z.array(z.object({ name: z.string() }).passthrough()).optional(),
-      isError: z.boolean().optional(),
-      structuredContent: z.unknown().optional(),
-    })
-    .optional(),
-  error: z.unknown().optional(),
-});
-
-async function rpc(response: Response) {
-  const text = await response.text();
-  expect(response.status, text).toBe(200);
-  const sseData = text.split("\n").find((line) => line.startsWith("data: "));
-  return rpcResponse.parse(JSON.parse(sseData ? sseData.slice(6) : text));
-}
-
 describe("HQ 6039 read-only MCP", () => {
   it.each([false, true])(
     "limits tool registration and dispatch (modern: %s)",
@@ -233,21 +192,44 @@ describe("HQ 6039 read-only MCP", () => {
           ctx,
         ).then(rpc);
       const list = await send();
-      expect(list.result?.tools).toHaveLength(4);
+      expect(list.result?.tools).toHaveLength(agentTools.length);
       expect(list.result?.tools?.map((tool) => tool.name)).toEqual(
+        expect.arrayContaining(agentTools),
+      );
+      const refused = everyTool.filter((name) => !agentTools.includes(name));
+      // These three can change a stuck record while looking like plain reads.
+      expect(refused).toEqual(
         expect.arrayContaining([
-          "get_google_analytics_page_performance",
-          "get_project_google_connection_status",
-          "get_search_console_performance",
-          "list_projects",
+          "get_local_rank_tracker",
+          "get_ai_visibility_tracker",
+          "get_ai_visibility_run",
         ]),
       );
-      for (const tool of ["create_project", "get_serp_results", "whoami"]) {
-        const denied = await send(tool);
-        expect(denied.error ?? denied.result).toBeDefined();
-        expect(denied.error !== undefined || denied.result?.isError).toBe(true);
+      for (const tool of refused) {
+        expect((await send(tool)).error?.message).toBe(
+          `Tool ${tool} not found`,
+        );
       }
       expect(mocks.getProjectForOrganization).not.toHaveBeenCalled();
+
+      for (const tool of ["get_rank_tracker", "get_rank_history"]) {
+        const foreign = await rpc(
+          await handleOpenSeoAgentMcpRequest(
+            request({
+              token,
+              modern,
+              name: tool,
+              id: foreignProjectId,
+              args: { trackerId: "3f1b2c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d" },
+            }),
+            {},
+            ctx,
+          ),
+        );
+        expect(foreign.result?.content).toEqual([
+          { type: "text", text: "NOT_FOUND" },
+        ]);
+      }
 
       const denied = await send(
         "get_project_google_connection_status",
