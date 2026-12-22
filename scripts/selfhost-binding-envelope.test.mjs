@@ -80,6 +80,23 @@ test("both layouts retain exact existing names and only add the three app bindin
   assert.deepEqual(app.CSP_REPORT_RATE_LIMIT.simple, { limit: 30, period: 60 });
 });
 
+test("HQ 6774: a later update keeps the three app bindings the first one added", () => {
+  const live = {
+    CSP_REPORT_RATE_LIMIT: "ratelimit",
+    EMBED_RATE_LIMIT: "ratelimit",
+    WEEKLY_REPORT_WORKFLOW: "workflow",
+  };
+  assert.deepEqual(bindingLayout("app", live), {
+    CSP_REPORT_RATE_LIMIT: { type: "inherit" },
+    EMBED_RATE_LIMIT: { type: "inherit" },
+    WEEKLY_REPORT_WORKFLOW: { type: "inherit" },
+  });
+  assert.throws(
+    () => bindingLayout("app", { EMBED_RATE_LIMIT: "plain_text" }),
+    /another type/,
+  );
+});
+
 test("credentials, unexpected values, failures and malformed replies never escape", () => {
   const parse = cloudflareResponse("upload", {
     AUTH_MODE: "cloudflare_access",

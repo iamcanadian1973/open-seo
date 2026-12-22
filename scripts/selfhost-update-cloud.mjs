@@ -11,6 +11,7 @@ import {
   bindingLayout,
   checkSecretNames,
   cloudflareResponse,
+  weeklyReportWorkflow,
 } from "./selfhost-update.mjs";
 
 const require = createRequire(import.meta.url);
@@ -724,9 +725,9 @@ export function makeCloud(
     describe("check for background OpenSEO workflow writes");
     for (const role of roles) {
       requireMatch((await readSchedules(role)).length === 0);
-      const weekly = layouts.app.WEEKLY_REPORT_WORKFLOW.name;
-      const workflowNames = [...plan.source[role].workflows];
-      if (role === "app" && includeWeekly) workflowNames.push(weekly);
+      const workflowNames = new Set(plan.source[role].workflows);
+      if (role === "app" && includeWeekly)
+        workflowNames.add(weeklyReportWorkflow);
       for (const workflow of workflowNames) {
         for (const status of [
           "queued",
@@ -737,7 +738,9 @@ export function makeCloud(
           "rollingBack",
         ]) {
           const instances = await request(
-            workflow === weekly ? "new workflow metadata" : "workflow metadata",
+            workflow === weeklyReportWorkflow
+              ? "new workflow metadata"
+              : "workflow metadata",
             account + "/workflows/" + workflow + "/instances",
             "GET",
             undefined,
